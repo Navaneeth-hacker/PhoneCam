@@ -58,6 +58,7 @@ static int write_exact(int fd, const void *buf, size_t n) {
 
 static int find_v4l2_device(char *out_path, size_t cap) {
     char fallback[300] = "";
+    int saw_obs = 0;
     DIR *d = opendir("/sys/devices/virtual/video4linux");
     if (!d) return -1;
 
@@ -81,6 +82,10 @@ static int find_v4l2_device(char *out_path, size_t cap) {
             closedir(d);
             return 0;
         }
+        if (strstr(card, "OBS") != NULL) {
+            saw_obs = 1;
+            continue;
+        }
         if (fallback[0] == '\0') {
             snprintf(fallback, sizeof(fallback), "%s", dev);
         }
@@ -90,10 +95,17 @@ static int find_v4l2_device(char *out_path, size_t cap) {
         snprintf(out_path, cap, "%s", fallback);
         return 0;
     }
+    if (saw_obs) {
+        fprintf(stderr,
+                "Only 'OBS Virtual Camera' was found; refusing to overwrite OBS's device.\n"
+                "Create a dedicated PhoneCam device side-by-side with:\n"
+                "  sudo v4l2loopback-ctl add -n \"PhoneCam\" -x 1\n"
+                "or run ./setup.sh (or pass --device /dev/videoX explicitly).\n");
+    }
     return -1;
 }
 
-static int open_v4l2(const char *dev_path, int width, int height) {
+static int open_v4l2(const char *dev_path, int *width, int *height) {
     int fd = open(dev_path, O_RDWR);
     if (fd < 0) {
         fprintf(stderr, "Failed to open %s: %s\n", dev_path, strerror(errno));
@@ -102,16 +114,24 @@ static int open_v4l2(const char *dev_path, int width, int height) {
     struct v4l2_format fmt;
     memset(&fmt, 0, sizeof(fmt));
     fmt.type = V4L2_BUF_TYPE_VIDEO_OUTPUT;
-    fmt.fmt.pix.width = (uint32_t)width;
-    fmt.fmt.pix.height = (uint32_t)height;
+    fmt.fmt.pix.width = (uint32_t)(*width);
+    fmt.fmt.pix.height = (uint32_t)(*height);
     fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUV420;
     fmt.fmt.pix.field = V4L2_FIELD_NONE;
-    fmt.fmt.pix.bytesperline = (uint32_t)width;
-    fmt.fmt.pix.sizeimage = (uint32_t)(width * height * 3 / 2);
+    fmt.fmt.pix.bytesperline = (uint32_t)(*width);
+    fmt.fmt.pix.sizeimage = (uint32_t)((*width) * (*height) * 3 / 2);
     if (ioctl(fd, VIDIOC_S_FMT, &fmt) < 0) {
         fprintf(stderr, "VIDIOC_S_FMT failed on %s: %s\n", dev_path, strerror(errno));
         close(fd);
         return -1;
+    }
+    if (fmt.fmt.pix.width > 0 && fmt.fmt.pix.height > 0 &&
+        ((int)fmt.fmt.pix.width != *width || (int)fmt.fmt.pix.height != *height)) {
+        fprintf(stderr,
+                "Note: %s kept active capture format %ux%u (close/reopen reader to switch to %dx%d)\n",
+                dev_path, fmt.fmt.pix.width, fmt.fmt.pix.height, *width, *height);
+        *width = (int)fmt.fmt.pix.width;
+        *height = (int)fmt.fmt.pix.height;
     }
     return fd;
 }
@@ -150,7 +170,30 @@ typedef struct {
     int rot;
     int mirror;
     int is_h264;
+    int need_idr;
+    int sent_sps;
 } decoder_t;
+
+static void h264_inspect(const uint8_t *buf, size_t len, int *has_sps_pps, int *has_idr) {
+    *has_sps_pps = 0;
+    *has_idr = 0;
+    for (size_t i = 0; i + 3 < len; i++) {
+        if (buf[i] == 0 && buf[i + 1] == 0) {
+            size_t hdr_idx = 0;
+            if (buf[i + 2] == 1) {
+                hdr_idx = i + 3;
+            } else if (i + 4 < len && buf[i + 2] == 0 && buf[i + 3] == 1) {
+                hdr_idx = i + 4;
+            }
+            if (hdr_idx > 0 && hdr_idx < len) {
+                uint8_t nal = buf[hdr_idx] & 0x1F;
+                if (nal == 7 || nal == 8) *has_sps_pps = 1;
+                else if (nal == 5) *has_idr = 1;
+                i = hdr_idx;
+            }
+        }
+    }
+}
 
 static void stop_decoder(decoder_t *dec) {
     if (!dec->active) return;
@@ -172,16 +215,26 @@ static int start_decoder(decoder_t *dec, int v4l2_fd, int out_w, int out_h,
     else if (rot == 270) strcat(vf, "transpose=2,");
     if (mirror) strcat(vf, "hflip,");
 
-    char tail[256];
-    snprintf(tail, sizeof(tail),
-             "scale=w=%d:h=%d:force_original_aspect_ratio=decrease,"
-             "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black,format=yuv420p",
-             out_w, out_h, out_w, out_h);
-    strcat(vf, tail);
+    int eff_w = (rot == 90 || rot == 270) ? in_h : in_w;
+    int eff_h = (rot == 90 || rot == 270) ? in_w : in_h;
+    int need_vf = (rot != 0 || mirror != 0 || eff_w != out_w || eff_h != out_h);
+    if (eff_w != out_w || eff_h != out_h) {
+        char tail[256];
+        snprintf(tail, sizeof(tail),
+                 "scale=w=%d:h=%d:force_original_aspect_ratio=decrease:flags=fast_bilinear,"
+                 "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:black,format=yuv420p",
+                 out_w, out_h, out_w, out_h);
+        strcat(vf, tail);
+    } else if (need_vf) {
+        strcat(vf, "format=yuv420p");
+    }
 
     int pipe_in[2];
     int pipe_out[2];
     if (pipe(pipe_in) < 0 || pipe(pipe_out) < 0) return -1;
+#ifdef F_SETPIPE_SZ
+    fcntl(pipe_out[1], F_SETPIPE_SZ, 1024 * 1024);
+#endif
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -195,20 +248,32 @@ static int start_decoder(decoder_t *dec, int v4l2_fd, int out_w, int out_h,
         close(pipe_in[0]); close(pipe_in[1]);
         close(pipe_out[0]); close(pipe_out[1]);
         if (is_h264) {
-            execlp("ffmpeg", "ffmpeg",
-                   "-hide_banner", "-loglevel", "error",
-                   "-fflags", "nobuffer", "-flags", "low_delay",
-                   "-probesize", "32768", "-analyzeduration", "0",
-                   "-f", "h264", "-vcodec", "h264", "-i", "pipe:0",
-                   "-vf", vf,
-                   "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1",
-                   (char *)NULL);
+            if (need_vf) {
+                execlp("ffmpeg", "ffmpeg",
+                       "-hide_banner", "-loglevel", "error",
+                       "-flags", "low_delay",
+                       "-threads", "4",
+                       "-probesize", "65536", "-analyzeduration", "0",
+                       "-f", "h264", "-i", "pipe:0",
+                       "-vf", vf,
+                       "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1",
+                       (char *)NULL);
+            } else {
+                execlp("ffmpeg", "ffmpeg",
+                       "-hide_banner", "-loglevel", "error",
+                       "-flags", "low_delay",
+                       "-threads", "4",
+                       "-probesize", "65536", "-analyzeduration", "0",
+                       "-f", "h264", "-i", "pipe:0",
+                       "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1",
+                       (char *)NULL);
+            }
         } else {
             execlp("ffmpeg", "ffmpeg",
                    "-hide_banner", "-loglevel", "error",
                    "-fflags", "nobuffer", "-flags", "low_delay",
                    "-f", "image2pipe", "-vcodec", "mjpeg", "-i", "pipe:0",
-                   "-vf", vf,
+                   "-vf", need_vf ? vf : "format=yuv420p",
                    "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1",
                    (char *)NULL);
         }
@@ -231,6 +296,8 @@ static int start_decoder(decoder_t *dec, int v4l2_fd, int out_w, int out_h,
     dec->rot = rot;
     dec->mirror = mirror;
     dec->is_h264 = is_h264;
+    dec->need_idr = is_h264 ? 1 : 0;
+    dec->sent_sps = 0;
     dec->active = 1;
 
     if (pthread_create(&dec->thread, NULL, ffmpeg_reader_thread, rctx) != 0) {
@@ -266,6 +333,14 @@ static int connect_tcp(const char *host, int port) {
     return sock;
 }
 
+static void request_sync_frame(const char *host, int port) {
+    int s = connect_tcp(host, port);
+    if (s < 0) return;
+    const char *req = "GET /cmd?sync=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    (void)write_exact(s, req, strlen(req));
+    close(s);
+}
+
 static int skip_http_headers(int sock) {
     char buf[4096];
     size_t len = 0;
@@ -284,22 +359,58 @@ static int skip_http_headers(int sock) {
     return -1;
 }
 
+static void parse_target(const char *arg, char *host_out, size_t host_cap, int *port_out) {
+    const char *p = arg;
+    if (strncmp(p, "http://", 7) == 0) p += 7;
+    else if (strncmp(p, "https://", 8) == 0) p += 8;
+
+    const char *slash = strchr(p, '/');
+    size_t len = slash ? (size_t)(slash - p) : strlen(p);
+    if (len == 0 || len >= host_cap) return;
+
+    char tmp[256];
+    if (len >= sizeof(tmp)) len = sizeof(tmp) - 1;
+    memcpy(tmp, p, len);
+    tmp[len] = '\0';
+
+    if (tmp[0] == '[') {
+        char *rb = strchr(tmp, ']');
+        if (rb) {
+            *rb = '\0';
+            snprintf(host_out, host_cap, "%s", tmp + 1);
+            if (rb[1] == ':' && rb[2] != '\0') *port_out = atoi(rb + 2);
+            return;
+        }
+    }
+
+    char *colon = strrchr(tmp, ':');
+    if (colon && strchr(tmp, ':') == colon && colon[1] != '\0') {
+        *colon = '\0';
+        *port_out = atoi(colon + 1);
+    }
+    snprintf(host_out, host_cap, "%s", tmp);
+}
+
 static void usage(const char *prog) {
     fprintf(stderr,
-            "Usage: %s [--ip <host>] [--port <port>] [--device </dev/videoX>] [--width W] [--height H]\n"
-            "  Default: --ip 127.0.0.1 --port 47470 (auto-detects v4l2loopback device & stream resolution)\n",
+            "Usage: %s [<host[:port]> | <http://host:port/>] [--ip <host[:port]>] [--port <port>] [--device </dev/videoX>] [--width W] [--height H]\n"
+            "  Default: --ip 127.0.0.1 --port 47470 (auto-detects PhoneCam v4l2loopback device & stream resolution)\n",
             prog);
 }
 
 int main(int argc, char **argv) {
-    const char *host = "127.0.0.1";
+    char host[256] = "127.0.0.1";
     int port = 47470;
+    const char *env_ip = getenv("PHONECAM_IP");
+    const char *env_port = getenv("PHONECAM_PORT");
+    if (env_ip && env_ip[0] != '\0') parse_target(env_ip, host, sizeof(host), &port);
+    if (env_port && env_port[0] != '\0') port = atoi(env_port);
     char dev_path[300] = "";
     int out_w = 0;
     int out_h = 0;
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--ip") == 0 && i + 1 < argc) host = argv[++i];
+        if (strcmp(argv[i], "--ip") == 0 && i + 1 < argc) parse_target(argv[++i], host, sizeof(host), &port);
         else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = atoi(argv[++i]);
         else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) snprintf(dev_path, sizeof(dev_path), "%s", argv[++i]);
         else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) out_w = atoi(argv[++i]);
@@ -307,6 +418,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             usage(argv[0]);
             return 0;
+        } else if (argv[i][0] != '-') {
+            parse_target(argv[i], host, sizeof(host), &port);
         }
     }
 
@@ -323,7 +436,7 @@ int main(int argc, char **argv) {
 
     int v4l2_fd = -1;
     if (out_w > 0 && out_h > 0) {
-        v4l2_fd = open_v4l2(dev_path, out_w, out_h);
+        v4l2_fd = open_v4l2(dev_path, &out_w, &out_h);
         if (v4l2_fd < 0) return 1;
         printf("PhoneCam receiver writing %dx%d YUV420 -> %s\n", out_w, out_h, dev_path);
     } else {
@@ -336,6 +449,9 @@ int main(int argc, char **argv) {
     memset(&dec, 0, sizeof(dec));
     uint8_t *payload = NULL;
     size_t payload_cap = 0;
+    uint8_t *sps_pps = NULL;
+    size_t sps_pps_len = 0;
+    size_t sps_pps_cap = 0;
 
     while (!g_quit) {
         int sock = connect_tcp(host, port);
@@ -351,6 +467,7 @@ int main(int argc, char **argv) {
         }
         printf("Connected to PhoneCam at %s:%d\n", host, port);
         fflush(stdout);
+        sps_pps_len = 0;
 
         while (!g_quit) {
             uint8_t hdr[16];
@@ -374,13 +491,32 @@ int main(int argc, char **argv) {
             }
             if (read_exact(sock, payload, len) < 0) break;
 
+            int has_sps_pps = 0;
+            int has_idr = 0;
+            if (is_h264) {
+                h264_inspect(payload, len, &has_sps_pps, &has_idr);
+                if (has_sps_pps && len <= 4096) {
+                    if (len > sps_pps_cap) {
+                        uint8_t *nb = realloc(sps_pps, len);
+                        if (nb) {
+                            sps_pps = nb;
+                            sps_pps_cap = len;
+                        }
+                    }
+                    if (sps_pps && len <= sps_pps_cap) {
+                        memcpy(sps_pps, payload, len);
+                        sps_pps_len = len;
+                    }
+                }
+            }
+
             if (v4l2_fd < 0) {
                 int auto_w = (rot == 90 || rot == 270) ? in_h : in_w;
                 int auto_h = (rot == 90 || rot == 270) ? in_w : in_h;
                 // Ensure even dimensions for YUV420.
                 out_w = auto_w & ~1;
                 out_h = auto_h & ~1;
-                v4l2_fd = open_v4l2(dev_path, out_w, out_h);
+                v4l2_fd = open_v4l2(dev_path, &out_w, &out_h);
                 if (v4l2_fd < 0) {
                     g_quit = 1;
                     break;
@@ -389,6 +525,7 @@ int main(int argc, char **argv) {
 
             if (!dec.active || dec.in_w != in_w || dec.in_h != in_h ||
                 dec.rot != rot || dec.mirror != mirror || dec.is_h264 != is_h264) {
+                int mid_stream_restart = dec.active;
                 printf("Stream format: %s %dx%d rot=%d mirror=%d -> %dx%d\n",
                        is_h264 ? "H.264" : "MJPEG", in_w, in_h, rot, mirror, out_w, out_h);
                 fflush(stdout);
@@ -396,6 +533,24 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "Failed to start ffmpeg decoder\n");
                     break;
                 }
+                if (is_h264 && mid_stream_restart && !has_idr) {
+                    request_sync_frame(host, port);
+                }
+            }
+
+            if (is_h264 && dec.need_idr) {
+                if (!has_sps_pps && !has_idr) {
+                    continue;
+                }
+                if (!has_sps_pps && !dec.sent_sps && sps_pps_len > 0) {
+                    if (write_exact(dec.in_fd, sps_pps, sps_pps_len) < 0) {
+                        stop_decoder(&dec);
+                        continue;
+                    }
+                    dec.sent_sps = 1;
+                }
+                if (has_sps_pps) dec.sent_sps = 1;
+                if (has_idr) dec.need_idr = 0;
             }
 
             if (write_exact(dec.in_fd, payload, len) < 0) {
@@ -411,6 +566,7 @@ int main(int argc, char **argv) {
     }
 
     stop_decoder(&dec);
+    free(sps_pps);
     free(payload);
     if (v4l2_fd >= 0) close(v4l2_fd);
     printf("PhoneCam receiver stopped.\n");

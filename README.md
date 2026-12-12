@@ -1,6 +1,6 @@
 # PhoneCam
 
-**Turn your Android phone into a watermark-free, low-latency USB & Wi-Fi virtual webcam (`v4l2loopback`) for Linux.**
+**Turn your Android phone into a watermark-free, low-latency USB & Wi-Fi virtual webcam (`v4l2loopback`) for Linux — coexisting side-by-side with OBS Virtual Camera.**
 
 Built with Android `Camera2` + a lightweight C `v4l2loopback` receiver (`ffmpeg` pipe), designed as a clean open-source alternative to DroidCam without watermarks or paywalls.
 
@@ -9,23 +9,22 @@ Built with Android `Camera2` + a lightweight C `v4l2loopback` receiver (`ffmpeg`
 ## Features
 
 - **100% Watermark-Free:** Full-resolution camera feed with no overlays, logos, or time limits.
+- **Side-by-Side with OBS Virtual Camera:** Creates and targets a dedicated `PhoneCam` `/dev/video*` loopback device (and persists `OBS Virtual Camera` + `PhoneCam` together in `/etc/modprobe.d/98-v4l2loopback.conf`), so OBS Studio can capture `PhoneCam` while simultaneously outputting to `OBS Virtual Camera`.
 - **USB (ADB) & Wi-Fi Streaming:**
-  - **USB:** Automatic `adb forward tcp:47470 tcp:47470` for low-latency, zero-Wi-Fi streaming.
-  - **Wi-Fi:** Stream over local network using the IP shown on the phone screen (`--ip <phone-ip>`).
-- **Virtual Webcam (`v4l2loopback`):** Works in OBS Studio, Zoom, Discord, Google Meet, Chrome, and Firefox as a standard `/dev/video*` webcam.
-- **Full Stock Hardware Capability (`Camera2 LEVEL_3` + Hardware `MediaCodec` H.264):**
-  - Supports up to **4K UHD (`3840×2160`)**, **Full Sensor 4:3 (`4096×3072` / `3280×2464`)**, **1080p Full HD (`1920×1080`)**, **720p**, and **60 fps** high-speed capture where supported by the phone's sensor.
-  - Hardware **H.264 High Profile** encoding (up to **50 Mbps**) with instant keyframe sync, plus optional **MJPEG** mode for direct browser preview.
-  - Full stock ISP tuning: **Preview/Video Stabilization (OIS + EIS)**, `HIGH_QUALITY` edge/noise-reduction/tonemap/aberration/hot-pixel/shading, face-priority metering, and dynamic low-light AE FPS.
-  - **Multi-Lens Zoom (`0.6x` – `10x`):** Quick lens pills (`0.6x` Ultra-Wide, `1x` Main, `2x`, `3x` Telephoto, `5x`) plus smooth pinch-to-zoom and Back/Front camera switching without dropping `/dev/video*`.
-  - Tap-to-focus reticle, Torch/Flash toggle, Exposure compensation (`EV`) & AE Lock, White Balance presets, Orientation lock (`Auto`/`Landscape`/`Portrait`), Mirror, and battery-saving **Dim Screen** mode (`☾`).
-- **Built-in Web Preview & Remote Control:** Open `http://<phone-ip>:47470/` (or `http://127.0.0.1:47470/` over ADB) in any browser.
+  - **USB:** Automatic `adb forward tcp:47470 tcp:47470` for low-latency streaming.
+  - **Wi-Fi / Hotspot:** Connect directly via `phonecam <ip>:<port>` (e.g., `phonecam 192.0.0.2:47470`), or save a default fallback target in `~/.config/phonecam/target` and run via `systemd --user` (`phonecam.service`).
+- **Full Multi-Sensor Hardware Support (`Camera2` + Physical Sensors):**
+  - Exposes all physical rear lenses individually alongside logical `Back Auto` and `Front` (verified on Nothing Phone / `FroggerPro`: `Back Auto (5.6mm)`, `Back Ultra-Wide (1.6mm f/2.2)`, `Back Main (5.6mm f/1.9)`, `Back Telephoto (12.2mm f/2.9)`, and `Front (2.7mm f/2.2)`).
+  - Supports **4K UHD (`3840×2160`)**, **Full Sensor 4:3 (`4096×3072` / `3280×2464`)**, **1080p Full HD (`1920×1080`)**, **720p**, plus **24 / 30 / 60 / 120 fps** (`CONSTRAINED_HIGH_SPEED_VIDEO` on supported main/telephoto sensors).
+  - Hardware **H.264 High Profile** encoding (4–80 Mbps, BT.709 dataspace) with SPS/PPS caching and instant IDR sync on rotation/mirror changes, plus optional **MJPEG** mode.
+  - Stock ISP tuning: **OIS + Morpho EIS Preview/Video Stabilization** (toggleable for zero-lookahead lowest latency), in-sensor zoom on physical streams, face-priority metering, tap-to-focus reticle, Torch, `EV` compensation & AE Lock, White Balance presets, Orientation lock, Mirror, and **Dim Screen** (`☾`).
+- **Built-in Web Preview & Remote Control:** Open `http://<phone-ip>:47470/` (or `http://127.0.0.1:47470/` over ADB) in any browser to switch sensors, resolution, FPS, codec, and zoom.
 
 ---
 
 ## Requirements
 
-- **Linux PC:** `gcc`, `make`, `ffmpeg`, `v4l2loopback` kernel module, and `adb` (Android `platform-tools`).
+- **Linux PC:** `gcc`, `make`, `ffmpeg`, `v4l2loopback` kernel module (`v4l2loopback-ctl`), and `adb` (Android `platform-tools`, for USB mode).
 - **Phone:** Android 9.0+ (`minSdk 28`) with **USB Debugging** enabled for USB mode.
 
 ---
@@ -36,28 +35,34 @@ Built with Android `Camera2` + a lightweight C `v4l2loopback` receiver (`ffmpeg`
 git clone https://github.com/Navaneeth-hacker/PhoneCam.git
 cd PhoneCam
 chmod +x setup.sh start.sh
-./setup.sh
+./setup.sh                # or: ./setup.sh 192.0.0.2:47470
+```
+
+To auto-start on login and keep it running in the background:
+
+```bash
+systemctl --user enable --now phonecam.service
 ```
 
 ---
 
 ## Usage
 
-**USB (ADB):**
+**USB (ADB) or saved Wi-Fi target (`~/.config/phonecam/target`):**
 ```bash
-./start.sh
-# or after setup.sh:
 phonecam
 ```
 
-**Wi-Fi:**
+**Direct Wi-Fi / Hotspot link:**
 ```bash
-phonecam --ip 192.168.1.42
+phonecam 192.0.0.2:47470
+# or:
+phonecam --ip 192.0.0.2 --port 47470
 ```
 
 **Custom Output Resolution / Device:**
 ```bash
-phonecam --width 1920 --height 1080 --device /dev/video0
+phonecam --width 1920 --height 1080 --device /dev/video3
 ```
 
-Then select **PhoneCam** (or the `v4l2loopback` device) as your camera in OBS Studio, Chrome, Discord, or Zoom.
+Then select **PhoneCam** as your camera in OBS Studio (Video Capture Device V4L2), Chrome, Discord, or Zoom.

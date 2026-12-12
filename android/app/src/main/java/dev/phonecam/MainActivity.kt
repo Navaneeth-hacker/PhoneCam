@@ -58,6 +58,7 @@ class MainActivity : Activity() {
     private lateinit var statusTitle: TextView
     private lateinit var statusAddr: TextView
     private lateinit var lensBar: LinearLayout
+    private lateinit var sensorBar: LinearLayout
     private lateinit var bottomBar: LinearLayout
     private lateinit var flipBtn: TextView
     private lateinit var torchBtn: TextView
@@ -70,6 +71,7 @@ class MainActivity : Activity() {
     private val uiHandler = Handler(Looper.getMainLooper())
     private var dimmed = false
     private var lastLensKey = ""
+    private var lastSensorKey = ""
 
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(id: Int) {}
@@ -262,6 +264,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             background = pillBg(0xB80F172A.toInt(), 14)
             setPadding(dp(12), dp(8), dp(12), dp(8))
+            setOnClickListener { showCameraPicker() }
         }
         statusDot = View(this).apply {
             background = GradientDrawable().apply {
@@ -304,11 +307,24 @@ class MainActivity : Activity() {
             }
         }
 
-        // Bottom column: Nothing-style lens zoom pills + control dock
+        // Bottom column: 1-tap physical sensor switcher + zoom pills + control dock
         val bottomCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
         }
+
+        sensorBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = pillBg(0xB00F172A.toInt(), 20)
+            setPadding(dp(6), dp(4), dp(6), dp(4))
+        }
+        bottomCol.addView(
+            sensorBar,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(6)
+            },
+        )
 
         lensBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -421,13 +437,50 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun refreshSensorBar(cam: CameraController) {
+        if (cam.cameras.size <= 2) {
+            sensorBar.visibility = View.GONE
+            return
+        }
+        sensorBar.visibility = View.VISIBLE
+        val key = "${cam.activeInfo.id}:${cam.cameras.joinToString(",") { it.id }}"
+        if (key == lastSensorKey) return
+        lastSensorKey = key
+
+        sensorBar.removeAllViews()
+        for (c in cam.cameras) {
+            val selected = (c.id == cam.activeInfo.id)
+            val tv = TextView(this).apply {
+                text = c.shortLabel
+                textSize = 11f
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                setTextColor(if (selected) 0xFF0B1120.toInt() else 0xFFCBD5E1.toInt())
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(12).toFloat()
+                    setColor(if (selected) 0xFF34D399.toInt() else Color.TRANSPARENT)
+                }
+                setPadding(dp(9), dp(4), dp(9), dp(4))
+                setOnClickListener { cam.switchCamera(c.id) }
+            }
+            sensorBar.addView(tv)
+        }
+    }
+
     private fun refreshLensBar(cam: CameraController) {
         val stops = buildList {
-            if (cam.activeInfo.minZoom <= 0.65f) add(0.6f)
-            add(1.0f)
-            if (cam.activeInfo.maxZoom >= 2.0f) add(2.0f)
-            if (cam.activeInfo.maxZoom >= 3.0f) add(3.0f)
-            if (cam.activeInfo.maxZoom >= 5.0f) add(5.0f)
+            if (cam.activeInfo.minZoom <= 0.65f) {
+                add(0.6f)
+                add(1.0f)
+                if (cam.activeInfo.maxZoom >= 2.0f) add(2.0f)
+                if (cam.activeInfo.maxZoom >= 3.5f) add(3.5f)
+                if (cam.activeInfo.maxZoom >= 5.0f) add(5.0f)
+                if (cam.activeInfo.maxZoom >= 10.0f) add(10.0f)
+            } else {
+                add(1.0f)
+                if (cam.activeInfo.maxZoom >= 2.0f) add(2.0f)
+                if (cam.activeInfo.maxZoom >= 4.0f) add(4.0f)
+                if (cam.activeInfo.maxZoom >= 8.0f) add(8.0f)
+            }
         }
         val key = "${cam.activeInfo.id}:${stops.joinToString(",")}:${"%.1f".format(cam.zoomRatio)}"
         if (key == lastLensKey) return
@@ -437,7 +490,7 @@ class MainActivity : Activity() {
         lensBar.removeAllViews()
         for (z in stops) {
             val selected = abs(z - activeStop) < 0.2f && abs(z - cam.zoomRatio) < 0.35f
-            val label = if (z < 1f) "${"%.1f".format(z)}x" else "${z.toInt()}x"
+            val label = if (z % 1.0f != 0f) "${"%.1f".format(z)}x" else "${z.toInt()}x"
             val tv = TextView(this).apply {
                 text = if (selected) "${"%.1f".format(cam.zoomRatio).removeSuffix(".0")}x" else label
                 textSize = 12f
@@ -462,12 +515,13 @@ class MainActivity : Activity() {
         (statusDot.background as? GradientDrawable)?.setColor(dotColor)
 
         if (cam != null) {
+            refreshSensorBar(cam)
             refreshLensBar(cam)
             val stateLabel = if (nClients > 0) "Streaming ($nClients)" else "Ready"
             val stabTag = if (settings.stabilization && (cam.activeInfo.supportsPreviewStab || cam.activeInfo.supportsOis)) " · STAB" else ""
             val codecTag = if (settings.codec == Settings.CODEC_H264) "H.264 ${settings.bitrateMbps}M" else "MJPEG ${settings.jpegQuality}%"
             statusTitle.text = "$stateLabel · ${cam.activeInfo.label} · ${cam.activeSize.width}×${cam.activeSize.height} @ ${cam.actualFps}fps · $codecTag$stabTag"
-            flipBtn.text = "⇄\n${if (cam.activeInfo.isFront) "Front" else "Back"}"
+            flipBtn.text = "⇄\n${cam.activeInfo.shortLabel}"
             torchBtn.text = if (cam.torchOn) "⚡\nOn" else "⚡\nOff"
             torchBtn.alpha = if (cam.activeInfo.hasFlash) 1f else 0.38f
             resBtn.text = "${if (settings.codec == Settings.CODEC_H264) "H264" else "JPG"}\n${cam.activeSize.height}p"
@@ -483,10 +537,15 @@ class MainActivity : Activity() {
 
     private fun showCameraPicker() {
         val cam = camera ?: return
-        val items = cam.cameras.map { it.label }.toTypedArray()
+        val items = cam.cameras.map { c ->
+            val ap = c.aperture?.let { "f/${"%.1f".format(it)}" } ?: ""
+            val res = c.sensorSize?.let { "${it.width}×${it.height}" } ?: ""
+            val meta = listOf(ap, res).filter { it.isNotEmpty() }.joinToString(" · ")
+            if (meta.isNotEmpty()) "${c.label} ($meta)" else c.label
+        }.toTypedArray()
         val cur = cam.cameras.indexOfFirst { it.id == cam.activeInfo.id }.coerceAtLeast(0)
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Select Camera")
+            .setTitle("Select Camera Sensor")
             .setSingleChoiceItems(items, cur) { d, which ->
                 cam.switchCamera(cam.cameras[which].id)
                 d.dismiss()
@@ -563,11 +622,16 @@ class MainActivity : Activity() {
 
         box.addView(TextView(this).apply { text = "Target FPS"; setTextColor(0xFF94A3B8.toInt()); setPadding(0, dp(10), 0, 0) })
         var selFps = settings.fps
-        val fpsOpts = listOf(24, 30, 60)
+        val fpsOpts = buildList {
+            add(24)
+            add(30)
+            add(60)
+            if (cam.activeInfo.supportsHighSpeed120) add(120)
+        }
         val fpsGroup = RadioGroup(this).apply {
             fpsOpts.forEach { f ->
                 addView(RadioButton(this@MainActivity).apply {
-                    text = "$f fps"
+                    text = if (f == 120) "$f fps (High-Speed 1080p/720p)" else "$f fps"
                     isChecked = (f == selFps)
                     setOnClickListener { selFps = f }
                 })
@@ -577,7 +641,7 @@ class MainActivity : Activity() {
 
         var stab = settings.stabilization
         box.addView(CheckBox(this).apply {
-            text = "Stock Preview/Video Stabilization (OIS + EIS)"
+            text = "OIS + Morpho EIS Stabilization (uncheck for lowest latency)"
             isChecked = stab
             setOnCheckedChangeListener { _, v -> stab = v }
         })

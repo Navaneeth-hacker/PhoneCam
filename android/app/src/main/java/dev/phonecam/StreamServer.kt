@@ -253,7 +253,16 @@ class StreamServer(
                 .put("clients", clients.size)
             val arr = JSONArray()
             for (c in cam.cameras) {
-                arr.put(JSONObject().put("id", c.id).put("label", c.label).put("front", c.isFront))
+                arr.put(
+                    JSONObject()
+                        .put("id", c.id)
+                        .put("label", c.label)
+                        .put("shortLabel", c.shortLabel)
+                        .put("front", c.isFront)
+                        .put("focalMm", c.focalMm?.toDouble())
+                        .put("aperture", c.aperture?.toDouble())
+                        .put("hs120", c.supportsHighSpeed120),
+                )
             }
             obj.put("cameras", arr)
         } else {
@@ -341,6 +350,9 @@ class StreamServer(
             needReconfig = false
         }
         if (needReconfig) cam.reconfigure()
+        if (params["sync"] == "1" || params["sync"] == "true") {
+            cam.requestSyncFrame()
+        }
         params["focus"]?.let { f ->
             val sp = f.split(',')
             if (sp.size == 2) {
@@ -537,7 +549,8 @@ class StreamServer(
   <div id="meta">Connecting...</div>
   <img id="feed" src="/video" alt="Switch to MJPEG for browser live preview (H.264 streams directly to phonecam receiver)" />
   <div class="bar">
-    <button onclick="cmd('camera=next')">Flip Camera</button>
+    <select id="cam" onchange="cmd('camera='+this.value)"></select>
+    <button onclick="cmd('camera=next')">Next Sensor</button>
     <button onclick="cmd('torch=toggle')">Torch</button>
     <button onclick="cmd('stabilization=toggle')">OIS/EIS</button>
     <button onclick="cmd('mirror=toggle')">Mirror</button>
@@ -548,6 +561,12 @@ class StreamServer(
       <option value="1920x1080" selected>1920x1080 (FHD)</option>
       <option value="3840x2160">3840x2160 (4K UHD)</option>
       <option value="4096x3072">4096x3072 (Full 4:3)</option>
+    </select>
+    <select id="fps" onchange="cmd('fps='+this.value)">
+      <option value="24">24 fps</option>
+      <option value="30" selected>30 fps</option>
+      <option value="60">60 fps</option>
+      <option value="120">120 fps</option>
     </select>
     <label>Zoom <input id="zoom" type="range" min="0.6" max="10" step="0.1" value="1" oninput="cmd('zoom='+this.value)" /></label>
   </div>
@@ -570,6 +589,25 @@ function update(s) {
   z.min = s.minZoom || 0.6;
   z.max = s.maxZoom || 10;
   z.value = s.zoom || 1;
+  const camSel = document.getElementById('cam');
+  if (Array.isArray(s.cameras)) {
+    const key = s.cameras.map(c => c.id + ':' + c.label).join('|');
+    if (camSel.dataset.key !== key) {
+      camSel.dataset.key = key;
+      camSel.innerHTML = '';
+      for (const c of s.cameras) {
+        const opt = document.createElement('option');
+        opt.value = c.id;
+        opt.textContent = c.label;
+        camSel.appendChild(opt);
+      }
+    }
+    camSel.value = s.cameraId;
+  }
+  const fpsSel = document.getElementById('fps');
+  if (fpsSel && s.fps) fpsSel.value = String(s.fps);
+  const resSel = document.getElementById('res');
+  if (resSel && s.width && s.height) resSel.value = s.width + 'x' + s.height;
 }
 setInterval(poll, 1500);
 poll();

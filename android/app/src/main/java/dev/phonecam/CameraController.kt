@@ -38,7 +38,13 @@ import kotlin.math.max
 
 data class CameraInfoItem(
     val id: String,
+    val openCameraId: String,
+    val physicalCameraId: String?,
     val label: String,
+    val shortLabel: String,
+    val focalMm: Float?,
+    val aperture: Float?,
+    val sensorSize: Size?,
     val isFront: Boolean,
     val sensorOrientation: Int,
     val hasFlash: Boolean,
@@ -50,6 +56,7 @@ data class CameraInfoItem(
     val supportsVideoStab: Boolean,
     val supportsOis: Boolean,
     val supportsHighSpeed60: Boolean,
+    val supportsHighSpeed120: Boolean,
     val physicalIds: Set<String>,
     val resolutions: List<Size>,
 )
@@ -112,69 +119,132 @@ class CameraController(
     private var activeArray: Rect? = null
     private var zoomRange: Range<Float>? = null
 
+    private fun buildCameraItem(
+        itemId: String,
+        openCameraId: String,
+        physicalCameraId: String?,
+        label: String,
+        shortLabel: String,
+        ch: CameraCharacteristics,
+        fallbackFlash: Boolean = false,
+    ): CameraInfoItem {
+        val facing = ch.get(CameraCharacteristics.LENS_FACING) ?: CameraCharacteristics.LENS_FACING_BACK
+        val isFront = facing == CameraCharacteristics.LENS_FACING_FRONT
+        val orient = ch.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val flash = (ch.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true) || fallbackFlash
+
+        val zRange = if (Build.VERSION.SDK_INT >= 30) {
+            ch.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+        } else null
+        val minZ = zRange?.lower ?: 1.0f
+        val maxZ = zRange?.upper ?: (ch.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4f)
+        val evRange = ch.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+
+        val stabModes = ch.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: intArrayOf()
+        val supportsPreviewStab = Build.VERSION.SDK_INT >= 33 &&
+            stabModes.contains(CameraCharacteristics.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION)
+        val supportsVideoStab = stabModes.contains(CameraCharacteristics.CONTROL_VIDEO_STABILIZATION_MODE_ON)
+        val oisModes = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: intArrayOf()
+        val supportsOis = oisModes.contains(CameraCharacteristics.LENS_OPTICAL_STABILIZATION_MODE_ON)
+
+        val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val codecSizes = map?.getOutputSizes(MediaCodec::class.java)?.toList() ?: emptyList()
+        val yuvSizes = map?.getOutputSizes(ImageFormat.YUV_420_888)?.toList() ?: emptyList()
+        val common = if (codecSizes.isNotEmpty() && yuvSizes.isNotEmpty()) {
+            val ySet = yuvSizes.toSet()
+            codecSizes.filter { it in ySet }.ifEmpty { yuvSizes }
+        } else {
+            codecSizes.ifEmpty { yuvSizes }.ifEmpty { listOf(Size(1920, 1080), Size(1280, 720)) }
+        }
+        val hs60 = (map?.highSpeedVideoFpsRanges?.any { it.upper >= 60 } == true) ||
+            (ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.any { it.upper >= 60 } == true)
+        val hs120 = map?.highSpeedVideoFpsRanges?.any { it.upper >= 120 } == true
+        val focal = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+        val aperture = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull()
+        val activeRect = ch.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        val sensorSize = activeRect?.let { Size(it.width(), it.height()) }
+
+        return CameraInfoItem(
+            id = itemId,
+            openCameraId = openCameraId,
+            physicalCameraId = physicalCameraId,
+            label = label,
+            shortLabel = shortLabel,
+            focalMm = focal,
+            aperture = aperture,
+            sensorSize = sensorSize,
+            isFront = isFront,
+            sensorOrientation = orient,
+            hasFlash = flash,
+            minZoom = minZ.coerceAtMost(1.0f),
+            maxZoom = max(1f, maxZ),
+            evMin = evRange?.lower ?: 0,
+            evMax = evRange?.upper ?: 0,
+            supportsPreviewStab = supportsPreviewStab,
+            supportsVideoStab = supportsVideoStab,
+            supportsOis = supportsOis,
+            supportsHighSpeed60 = hs60,
+            supportsHighSpeed120 = hs120,
+            physicalIds = ch.physicalCameraIds,
+            resolutions = common.sortedByDescending { it.width * it.height },
+        )
+    }
+
     private fun enumerateCameras(): List<CameraInfoItem> {
         val list = mutableListOf<CameraInfoItem>()
+        val usedIds = mgr.cameraIdList.toMutableSet()
         var backIdx = 0
         var frontIdx = 0
         for (id in mgr.cameraIdList) {
             val ch = mgr.getCameraCharacteristics(id)
             val facing = ch.get(CameraCharacteristics.LENS_FACING) ?: CameraCharacteristics.LENS_FACING_BACK
             val isFront = facing == CameraCharacteristics.LENS_FACING_FRONT
-            val orient = ch.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
             val flash = ch.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-
-            val zRange = if (Build.VERSION.SDK_INT >= 30) {
-                ch.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
-            } else null
-            val minZ = zRange?.lower ?: 1.0f
-            val maxZ = zRange?.upper ?: (ch.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4f)
-            val evRange = ch.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
-
-            val stabModes = ch.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: intArrayOf()
-            val supportsPreviewStab = Build.VERSION.SDK_INT >= 33 &&
-                stabModes.contains(CameraCharacteristics.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION)
-            val supportsVideoStab = stabModes.contains(CameraCharacteristics.CONTROL_VIDEO_STABILIZATION_MODE_ON)
-            val oisModes = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: intArrayOf()
-            val supportsOis = oisModes.contains(CameraCharacteristics.LENS_OPTICAL_STABILIZATION_MODE_ON)
-
-            val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            val codecSizes = map?.getOutputSizes(MediaCodec::class.java)?.toList() ?: emptyList()
-            val yuvSizes = map?.getOutputSizes(ImageFormat.YUV_420_888)?.toList() ?: emptyList()
-            val common = if (codecSizes.isNotEmpty() && yuvSizes.isNotEmpty()) {
-                val ySet = yuvSizes.toSet()
-                codecSizes.filter { it in ySet }.ifEmpty { yuvSizes }
-            } else {
-                codecSizes.ifEmpty { yuvSizes }.ifEmpty { listOf(Size(1920, 1080), Size(1280, 720)) }
-            }
-            val hs60 = (map?.highSpeedVideoFpsRanges?.any { it.upper >= 60 } == true) ||
-                (ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.any { it.upper >= 60 } == true)
-
             val focal = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
             val suffix = focal?.let { " (${"%.1f".format(it)}mm)" } ?: ""
-            val label = if (isFront) {
+            val physIds = ch.physicalCameraIds
+
+            if (isFront) {
                 frontIdx++
-                if (frontIdx == 1) "Front$suffix" else "Front $frontIdx$suffix"
+                val label = if (frontIdx == 1) "Front$suffix" else "Front $frontIdx$suffix"
+                val shortLabel = if (frontIdx == 1) "Front" else "Front $frontIdx"
+                list += buildCameraItem(id, id, null, label, shortLabel, ch)
             } else {
                 backIdx++
-                if (backIdx == 1) "Back$suffix" else "Back $backIdx$suffix"
+                val hasMulti = physIds.size > 1
+                val base = if (backIdx == 1) "Back" else "Back $backIdx"
+                val label = if (hasMulti) "$base Auto$suffix" else "$base$suffix"
+                val shortLabel = if (hasMulti) "Auto" else base
+                list += buildCameraItem(id, id, null, label, shortLabel, ch)
+
+                if (hasMulti) {
+                    val mainFocal = focal ?: 5.0f
+                    val physEntries = physIds.mapNotNull { pid ->
+                        runCatching { pid to mgr.getCameraCharacteristics(pid) }.getOrNull()
+                    }.sortedBy { (_, pch) ->
+                        pch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: mainFocal
+                    }
+                    for ((pid, pch) in physEntries) {
+                        val pFocal = pch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+                        val pSuffix = pFocal?.let { " (${"%.1f".format(it)}mm)" } ?: ""
+                        val (role, shortRole) = when {
+                            pFocal != null && pFocal < mainFocal * 0.75f -> "Ultra-Wide" to "0.6x UW"
+                            pFocal != null && pFocal > mainFocal * 1.4f -> "Telephoto" to "3.5x Tele"
+                            else -> "Main" to "1x Main"
+                        }
+                        val itemId = if (usedIds.add(pid)) pid else "$id:$pid"
+                        list += buildCameraItem(
+                            itemId = itemId,
+                            openCameraId = id,
+                            physicalCameraId = pid,
+                            label = "$base $role$pSuffix",
+                            shortLabel = shortRole,
+                            ch = pch,
+                            fallbackFlash = flash,
+                        )
+                    }
+                }
             }
-            list += CameraInfoItem(
-                id = id,
-                label = label,
-                isFront = isFront,
-                sensorOrientation = orient,
-                hasFlash = flash,
-                minZoom = minZ.coerceAtMost(1.0f),
-                maxZoom = max(1f, maxZ),
-                evMin = evRange?.lower ?: 0,
-                evMax = evRange?.upper ?: 0,
-                supportsPreviewStab = supportsPreviewStab,
-                supportsVideoStab = supportsVideoStab,
-                supportsOis = supportsOis,
-                supportsHighSpeed60 = hs60,
-                physicalIds = ch.physicalCameraIds,
-                resolutions = common.sortedByDescending { it.width * it.height },
-            )
         }
         return list
     }
@@ -421,7 +491,8 @@ class CameraController(
         val st = if (tv != null && tv.isAvailable) tv.surfaceTexture else null
 
         try {
-            val ch = mgr.getCameraCharacteristics(activeInfo.id)
+            val openCh = mgr.getCameraCharacteristics(activeInfo.openCameraId)
+            val ch = activeInfo.physicalCameraId?.let { mgr.getCameraCharacteristics(it) } ?: openCh
             activeChars = ch
             activeArray = ch.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
             if (Build.VERSION.SDK_INT >= 30) {
@@ -460,10 +531,10 @@ class CameraController(
             }
 
             opened = true
-            mgr.openCamera(activeInfo.id, callbackExecutor, object : CameraDevice.StateCallback() {
+            mgr.openCamera(activeInfo.openCameraId, callbackExecutor, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
                     cameraDevice = camera
-                    createCaptureSession(camera, ch, streamTargetSurface)
+                    createCaptureSession(camera, openCh, ch, streamTargetSurface)
                     if (tv != null && tv.isAvailable) {
                         tv.post { updatePreviewTransform(tv) }
                     }
@@ -575,7 +646,12 @@ class CameraController(
         return surf
     }
 
-    private fun createCaptureSession(camera: CameraDevice, ch: CameraCharacteristics, streamSurface: Surface) {
+    private fun createCaptureSession(
+        camera: CameraDevice,
+        openCh: CameraCharacteristics,
+        ch: CameraCharacteristics,
+        streamSurface: Surface,
+    ) {
         val ps = previewSurface
         try {
             val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
@@ -604,16 +680,9 @@ class CameraController(
 
             val outputs = mutableListOf<OutputConfiguration>()
             val useCases = if (Build.VERSION.SDK_INT >= 33) {
-                ch.get(CameraCharacteristics.SCALER_AVAILABLE_STREAM_USE_CASES) ?: longArrayOf()
+                openCh.get(CameraCharacteristics.SCALER_AVAILABLE_STREAM_USE_CASES) ?: longArrayOf()
             } else longArrayOf()
-            // At 60 fps on logical multi-camera (e.g. Nothing Camera 0), pin outputs to the main physical
-            // sensor ("4" if present) so CamX bypasses multi-camera SAT fusion that caps at 30 fps.
-            val pinPhysicalId = if (settings.fps >= 60 && activeInfo.physicalIds.isNotEmpty()) {
-                when {
-                    activeInfo.physicalIds.contains("4") -> "4"
-                    else -> activeInfo.physicalIds.first()
-                }
-            } else null
+            val pinPhysicalId = activeInfo.physicalCameraId
             if (ps != null) {
                 val previewOut = OutputConfiguration(ps)
                 if (pinPhysicalId != null) previewOut.setPhysicalCameraId(pinPhysicalId)
@@ -648,9 +717,9 @@ class CameraController(
                     }
 
                     override fun onConfigureFailed(s: CameraCaptureSession) {
-                        if (useHighSpeed) {
+                        if (useHighSpeed || pinPhysicalId != null) {
                             isHighSpeedSession = false
-                            createRegularFallback(camera, ch, ps, streamSurface)
+                            createRegularFallback(camera, ch, ps, streamSurface, pinPhysicalId)
                         }
                     }
                 },
@@ -660,7 +729,13 @@ class CameraController(
         }
     }
 
-    private fun createRegularFallback(camera: CameraDevice, ch: CameraCharacteristics, ps: Surface?, streamSurface: Surface) {
+    private fun createRegularFallback(
+        camera: CameraDevice,
+        ch: CameraCharacteristics,
+        ps: Surface?,
+        streamSurface: Surface,
+        pinPhysicalId: String? = activeInfo.physicalCameraId,
+    ) {
         try {
             val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
                 if (ps != null) addTarget(ps)
@@ -672,8 +747,10 @@ class CameraController(
             previewBuilder = builder
             applyParamsToBuilder(builder, ch)
             val outs = buildList {
-                if (ps != null) add(OutputConfiguration(ps))
-                add(OutputConfiguration(streamSurface))
+                if (ps != null) {
+                    add(OutputConfiguration(ps).apply { if (pinPhysicalId != null) setPhysicalCameraId(pinPhysicalId) })
+                }
+                add(OutputConfiguration(streamSurface).apply { if (pinPhysicalId != null) setPhysicalCameraId(pinPhysicalId) })
             }
             val cfg = SessionConfiguration(
                 SessionConfiguration.SESSION_REGULAR,
@@ -930,18 +1007,19 @@ class CameraController(
     }
 
     private fun chooseFpsRange(ch: CameraCharacteristics, targetFps: Int, lockConstant: Boolean): Range<Int>? {
+        val effTarget = if (targetFps > 60 && !activeInfo.supportsHighSpeed120) 60 else targetFps
         val ranges = ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: return null
-        val matching = ranges.filter { it.upper >= targetFps }
-        if (matching.isEmpty() && targetFps >= 60) {
-            return if (lockConstant) Range(targetFps, targetFps) else Range(30, targetFps)
+        val matching = ranges.filter { it.upper >= effTarget }
+        if (matching.isEmpty() && effTarget >= 60) {
+            return if (lockConstant) Range(effTarget, effTarget) else Range(30, effTarget)
         }
         val pool = if (matching.isNotEmpty()) matching else ranges.toList()
         return if (lockConstant) {
-            pool.minByOrNull { abs(it.upper - targetFps) + abs(it.lower - targetFps) }
+            pool.minByOrNull { abs(it.upper - effTarget) + abs(it.lower - effTarget) }
         } else {
             // Prefer Nothing stock-like variable lower bound (e.g. [15, 30]) for cleaner low-light exposure.
-            pool.filter { it.upper == targetFps && it.lower < it.upper }.minByOrNull { it.lower }
-                ?: pool.minByOrNull { abs(it.upper - targetFps) }
+            pool.filter { it.upper == effTarget && it.lower < it.upper }.minByOrNull { it.lower }
+                ?: pool.minByOrNull { abs(it.upper - effTarget) }
         }
     }
 }
