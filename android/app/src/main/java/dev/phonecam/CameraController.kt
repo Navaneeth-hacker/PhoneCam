@@ -6,10 +6,10 @@ import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.Rect
 import android.graphics.RectF
-import android.graphics.SurfaceTexture
 import android.graphics.YuvImage
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
@@ -18,7 +18,11 @@ import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.Image
 import android.media.ImageReader
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Range
@@ -26,10 +30,11 @@ import android.util.Size
 import android.view.Surface
 import android.view.TextureView
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.max
-import kotlin.math.min
 
 data class CameraInfoItem(
     val id: String,
@@ -37,21 +42,30 @@ data class CameraInfoItem(
     val isFront: Boolean,
     val sensorOrientation: Int,
     val hasFlash: Boolean,
+    val minZoom: Float,
     val maxZoom: Float,
     val evMin: Int,
     val evMax: Int,
+    val supportsPreviewStab: Boolean,
+    val supportsVideoStab: Boolean,
+    val supportsOis: Boolean,
+    val supportsHighSpeed60: Boolean,
+    val physicalIds: Set<String>,
+    val resolutions: List<Size>,
 )
 
 class CameraController(
     private val ctx: Context,
     private val settings: Settings,
-    private val onFrame: (jpeg: ByteArray, length: Int, w: Int, h: Int, rotDeg: Int, mirror: Boolean) -> Unit,
+    private val onFrame: (data: ByteArray, length: Int, w: Int, h: Int, rotDeg: Int, mirror: Boolean, isH264: Boolean, isKeyFrame: Boolean) -> Unit,
+    private val onCodecConfig: (spsPps: ByteArray) -> Unit,
     private val onStateChanged: () -> Unit,
 ) {
     private val mgr = ctx.getSystemService(CameraManager::class.java)
     private val thread = HandlerThread("PhoneCam-Camera2").apply { start() }
     private val handler = Handler(thread.looper)
     private val executor = Executors.newSingleThreadExecutor()
+    private val callbackExecutor = Executors.newSingleThreadExecutor()
 
     val cameras: List<CameraInfoItem> = enumerateCameras()
     var activeInfo: CameraInfoItem = pickInitialCamera()
@@ -60,9 +74,15 @@ class CameraController(
     private var cameraDevice: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var previewBuilder: CaptureRequest.Builder? = null
+    private var activeChars: CameraCharacteristics? = null
     private var imageReader: ImageReader? = null
+    private var mediaCodec: MediaCodec? = null
+    private var codecInputSurface: Surface? = null
+    private var encoderThread: Thread? = null
+    private val encoderRunning = AtomicBoolean(false)
     private var previewSurface: Surface? = null
     private var textureView: TextureView? = null
+    private var isHighSpeedSession = false
 
     var displayRotation: Int = Surface.ROTATION_0
     var activeSize: Size = Size(settings.width, settings.height)
@@ -82,10 +102,13 @@ class CameraController(
     private var fpsCount = 0
     private var fpsWindowStartMs = System.currentTimeMillis()
     private var opened = false
+    private val closeLock = java.util.concurrent.locks.ReentrantLock()
+    private val closeCond = closeLock.newCondition()
+    @Volatile
+    private var closingDevice = false
 
-    // Reusable buffers to minimize GC pressure while streaming.
     private var nv21Buf = ByteArray(0)
-    private val jpegOut = ByteArrayOutputStream(256 * 1024)
+    private val jpegOut = ByteArrayOutputStream(512 * 1024)
     private var activeArray: Rect? = null
     private var zoomRange: Range<Float>? = null
 
@@ -95,20 +118,37 @@ class CameraController(
         var frontIdx = 0
         for (id in mgr.cameraIdList) {
             val ch = mgr.getCameraCharacteristics(id)
-            val caps = ch.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
-            if (caps != null && caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA)) {
-                // Keep logical camera, skip nothing unless duplicated
-            }
             val facing = ch.get(CameraCharacteristics.LENS_FACING) ?: CameraCharacteristics.LENS_FACING_BACK
             val isFront = facing == CameraCharacteristics.LENS_FACING_FRONT
             val orient = ch.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
             val flash = ch.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-            val maxZ = if (Build.VERSION.SDK_INT >= 30) {
-                ch.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.upper ?: 4f
-            } else {
-                ch.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4f
-            }
+
+            val zRange = if (Build.VERSION.SDK_INT >= 30) {
+                ch.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+            } else null
+            val minZ = zRange?.lower ?: 1.0f
+            val maxZ = zRange?.upper ?: (ch.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4f)
             val evRange = ch.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+
+            val stabModes = ch.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: intArrayOf()
+            val supportsPreviewStab = Build.VERSION.SDK_INT >= 33 &&
+                stabModes.contains(CameraCharacteristics.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION)
+            val supportsVideoStab = stabModes.contains(CameraCharacteristics.CONTROL_VIDEO_STABILIZATION_MODE_ON)
+            val oisModes = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: intArrayOf()
+            val supportsOis = oisModes.contains(CameraCharacteristics.LENS_OPTICAL_STABILIZATION_MODE_ON)
+
+            val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val codecSizes = map?.getOutputSizes(MediaCodec::class.java)?.toList() ?: emptyList()
+            val yuvSizes = map?.getOutputSizes(ImageFormat.YUV_420_888)?.toList() ?: emptyList()
+            val common = if (codecSizes.isNotEmpty() && yuvSizes.isNotEmpty()) {
+                val ySet = yuvSizes.toSet()
+                codecSizes.filter { it in ySet }.ifEmpty { yuvSizes }
+            } else {
+                codecSizes.ifEmpty { yuvSizes }.ifEmpty { listOf(Size(1920, 1080), Size(1280, 720)) }
+            }
+            val hs60 = (map?.highSpeedVideoFpsRanges?.any { it.upper >= 60 } == true) ||
+                (ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.any { it.upper >= 60 } == true)
+
             val focal = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
             val suffix = focal?.let { " (${"%.1f".format(it)}mm)" } ?: ""
             val label = if (isFront) {
@@ -124,9 +164,16 @@ class CameraController(
                 isFront = isFront,
                 sensorOrientation = orient,
                 hasFlash = flash,
+                minZoom = minZ.coerceAtMost(1.0f),
                 maxZoom = max(1f, maxZ),
                 evMin = evRange?.lower ?: 0,
                 evMax = evRange?.upper ?: 0,
+                supportsPreviewStab = supportsPreviewStab,
+                supportsVideoStab = supportsVideoStab,
+                supportsOis = supportsOis,
+                supportsHighSpeed60 = hs60,
+                physicalIds = ch.physicalCameraIds,
+                resolutions = common.sortedByDescending { it.width * it.height },
             )
         }
         return list
@@ -142,7 +189,18 @@ class CameraController(
     fun attachPreview(tv: TextureView) {
         textureView = tv
         if (tv.isAvailable) {
+            reconfigure()
+        } else {
             start()
+        }
+    }
+
+    fun detachPreview() {
+        handler.post {
+            if (previewSurface != null) {
+                closeInternal()
+                openCameraInternal()
+            }
         }
     }
 
@@ -154,9 +212,7 @@ class CameraController(
     }
 
     fun stop() {
-        handler.post {
-            closeInternal()
-        }
+        handler.post { closeInternal() }
     }
 
     fun release() {
@@ -165,6 +221,15 @@ class CameraController(
             thread.quitSafely()
         }
         executor.shutdown()
+        callbackExecutor.shutdown()
+    }
+
+    fun reconfigure() {
+        handler.post {
+            closeInternal()
+            openCameraInternal()
+            onStateChanged()
+        }
     }
 
     fun switchCamera(targetId: String? = null) {
@@ -173,7 +238,6 @@ class CameraController(
             val next = if (targetId != null) {
                 cameras.firstOrNull { it.id == targetId } ?: activeInfo
             } else {
-                // Toggle cleanly between primary back and primary front, or cycle if >2.
                 val curIdx = cameras.indexOfFirst { it.id == activeInfo.id }.coerceAtLeast(0)
                 cameras[(curIdx + 1) % cameras.size]
             }
@@ -214,7 +278,7 @@ class CameraController(
 
     fun setZoom(ratio: Float) {
         handler.post {
-            zoomRatio = ratio.coerceIn(1.0f, activeInfo.maxZoom)
+            zoomRatio = ratio.coerceIn(activeInfo.minZoom, activeInfo.maxZoom)
             applyControlParams()
             onStateChanged()
         }
@@ -233,6 +297,21 @@ class CameraController(
             aeLocked = locked
             applyControlParams()
             onStateChanged()
+        }
+    }
+
+    fun applyLiveSettings() {
+        handler.post {
+            applyControlParams()
+            onStateChanged()
+        }
+    }
+
+    fun requestSyncFrame() {
+        val mc = mediaCodec ?: return
+        try {
+            mc.setParameters(Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) })
+        } catch (_: Exception) {
         }
     }
 
@@ -259,10 +338,14 @@ class CameraController(
             b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
             b.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
             try {
-                s.capture(b.build(), null, handler)
+                if (isHighSpeedSession && s is CameraConstrainedHighSpeedCaptureSession) {
+                    s.captureBurst(s.createHighSpeedRequestList(b.build()), null, handler)
+                } else {
+                    s.capture(b.build(), null, handler)
+                }
                 b.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
                 b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-                s.setRepeatingRequest(b.build(), null, handler)
+                submitRepeating(b, s)
             } catch (_: Exception) {
             }
         }
@@ -316,7 +399,6 @@ class CameraController(
             matrix.postScale(scale, scale, centerX, centerY)
             matrix.postRotate((90 * (rotDeg / 90 - 2)).toFloat(), centerX, centerY)
         } else {
-            // Portrait (0 or 180): TextureView implicitly maps sensor landscape into portrait view.
             val targetAspect = bufH / bufW
             val viewAspect = vw / vh
             val sx = if (viewAspect > targetAspect) 1f else (vh * targetAspect) / vw
@@ -336,39 +418,55 @@ class CameraController(
     @SuppressLint("MissingPermission")
     private fun openCameraInternal() {
         val tv = textureView
-        if (tv == null || !tv.isAvailable) return
-        val st = tv.surfaceTexture ?: return
+        val st = if (tv != null && tv.isAvailable) tv.surfaceTexture else null
 
         try {
             val ch = mgr.getCameraCharacteristics(activeInfo.id)
+            activeChars = ch
             activeArray = ch.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
             if (Build.VERSION.SDK_INT >= 30) {
                 zoomRange = ch.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
             }
             val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            val choices = map?.getOutputSizes(ImageFormat.YUV_420_888) ?: arrayOf(Size(1280, 720))
+            val useH264 = settings.codec == Settings.CODEC_H264
+            val choices = (if (useH264) map?.getOutputSizes(MediaCodec::class.java) else map?.getOutputSizes(ImageFormat.YUV_420_888))
+                ?: arrayOf(Size(1920, 1080), Size(1280, 720))
             activeSize = chooseBestSize(choices, settings.width, settings.height)
 
-            st.setDefaultBufferSize(activeSize.width, activeSize.height)
-            previewSurface = Surface(st)
+            if (st != null) {
+                val previewChoices = map?.getOutputSizes(android.graphics.SurfaceTexture::class.java) ?: choices
+                val previewSize = choosePreviewSize(previewChoices, activeSize)
+                st.setDefaultBufferSize(previewSize.width, previewSize.height)
+                previewSurface = Surface(st)
+            } else {
+                previewSurface = null
+            }
 
-            imageReader = ImageReader.newInstance(activeSize.width, activeSize.height, ImageFormat.YUV_420_888, 3).apply {
-                setOnImageAvailableListener({ reader ->
-                    val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
-                    try {
-                        processImage(img)
-                    } finally {
-                        img.close()
-                    }
-                }, handler)
+            val streamTargetSurface: Surface
+            if (useH264) {
+                streamTargetSurface = startMediaCodec(activeSize.width, activeSize.height, settings.fps, settings.bitrateMbps)
+            } else {
+                imageReader = ImageReader.newInstance(activeSize.width, activeSize.height, ImageFormat.YUV_420_888, 3).apply {
+                    setOnImageAvailableListener({ reader ->
+                        val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                        try {
+                            processImage(img)
+                        } finally {
+                            img.close()
+                        }
+                    }, handler)
+                }
+                streamTargetSurface = imageReader!!.surface
             }
 
             opened = true
-            mgr.openCamera(activeInfo.id, object : CameraDevice.StateCallback() {
+            mgr.openCamera(activeInfo.id, callbackExecutor, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
                     cameraDevice = camera
-                    createCaptureSession(camera, ch)
-                    tv.post { updatePreviewTransform(tv) }
+                    createCaptureSession(camera, ch, streamTargetSurface)
+                    if (tv != null && tv.isAvailable) {
+                        tv.post { updatePreviewTransform(tv) }
+                    }
                     onStateChanged()
                 }
 
@@ -376,6 +474,8 @@ class CameraController(
                     camera.close()
                     cameraDevice = null
                     opened = false
+                    closeLock.lock()
+                    try { closingDevice = false; closeCond.signalAll() } finally { closeLock.unlock() }
                     onStateChanged()
                 }
 
@@ -383,42 +483,206 @@ class CameraController(
                     camera.close()
                     cameraDevice = null
                     opened = false
+                    closeLock.lock()
+                    try { closingDevice = false; closeCond.signalAll() } finally { closeLock.unlock() }
                     onStateChanged()
                 }
-            }, handler)
+
+                override fun onClosed(camera: CameraDevice) {
+                    closeLock.lock()
+                    try { closingDevice = false; closeCond.signalAll() } finally { closeLock.unlock() }
+                }
+            })
         } catch (_: Exception) {
             opened = false
         }
     }
 
-    private fun createCaptureSession(camera: CameraDevice, ch: CameraCharacteristics) {
-        val ps = previewSurface ?: return
-        val ir = imageReader ?: return
+    private fun startMediaCodec(w: Int, h: Int, fps: Int, bitrateMbps: Int): Surface {
+        val bitrate = bitrateMbps.coerceIn(4, 80) * 1_000_000
+        val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+            setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
+            setInteger(
+                MediaFormat.KEY_LEVEL,
+                if (w >= 3840 && fps >= 60) MediaCodecInfo.CodecProfileLevel.AVCLevel52
+                else MediaCodecInfo.CodecProfileLevel.AVCLevel51,
+            )
+            if (Build.VERSION.SDK_INT >= 30) {
+                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            }
+        }
+        val mc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         try {
+            mc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        } catch (_: Exception) {
+            // Fallback without explicit profile/level if sensor size exceeds level limits.
+            val fallback = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            }
+            mc.configure(fallback, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        }
+        val surf = mc.createInputSurface()
+        mc.start()
+        mediaCodec = mc
+        codecInputSurface = surf
+        encoderRunning.set(true)
+
+        encoderThread = Thread({
+            val info = MediaCodec.BufferInfo()
+            while (encoderRunning.get()) {
+                val idx = try {
+                    mc.dequeueOutputBuffer(info, 25_000L)
+                } catch (_: Exception) {
+                    break
+                }
+                if (idx >= 0) {
+                    try {
+                        val buf = mc.getOutputBuffer(idx)
+                        if (buf != null && info.size > 0) {
+                            buf.position(info.offset)
+                            buf.limit(info.offset + info.size)
+                            val bytes = ByteArray(info.size)
+                            buf.get(bytes)
+                            val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                            val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                            if (isConfig) {
+                                onCodecConfig(bytes)
+                            } else {
+                                tickFps()
+                                onFrame(
+                                    bytes, bytes.size,
+                                    activeSize.width, activeSize.height,
+                                    effectiveRotationDegrees(), effectiveMirror(),
+                                    true, isKey,
+                                )
+                            }
+                        }
+                    } finally {
+                        try { mc.releaseOutputBuffer(idx, false) } catch (_: Exception) {}
+                    }
+                }
+            }
+        }, "PhoneCam-H264").apply { start() }
+
+        return surf
+    }
+
+    private fun createCaptureSession(camera: CameraDevice, ch: CameraCharacteristics, streamSurface: Surface) {
+        val ps = previewSurface
+        try {
+            val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val hsRanges = if (ps != null && settings.fps >= 60 && settings.codec == Settings.CODEC_H264 && map != null) {
+                runCatching { map.getHighSpeedVideoFpsRangesFor(activeSize) }.getOrNull()
+                    ?.filter { it.upper >= settings.fps }
+            } else null
+
+            val useHighSpeed = !hsRanges.isNullOrEmpty()
+            isHighSpeedSession = useHighSpeed
+
             val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
-                addTarget(ps)
-                addTarget(ir.surface)
-                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-                chooseFpsRange(ch, settings.fps)?.let {
-                    set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
+                if (ps != null) addTarget(ps)
+                addTarget(streamSurface)
+                if (useHighSpeed) {
+                    val r = hsRanges.minByOrNull { abs(it.upper - settings.fps) + abs(it.lower - settings.fps) }!!
+                    set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, r)
+                } else {
+                    chooseFpsRange(ch, settings.fps, settings.lockConstantFps)?.let {
+                        set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
+                    }
                 }
             }
             previewBuilder = builder
-            applyParamsToBuilder(builder)
+            applyParamsToBuilder(builder, ch)
 
-            val outputs = listOf(OutputConfiguration(ps), OutputConfiguration(ir.surface))
+            val outputs = mutableListOf<OutputConfiguration>()
+            val useCases = if (Build.VERSION.SDK_INT >= 33) {
+                ch.get(CameraCharacteristics.SCALER_AVAILABLE_STREAM_USE_CASES) ?: longArrayOf()
+            } else longArrayOf()
+            // At 60 fps on logical multi-camera (e.g. Nothing Camera 0), pin outputs to the main physical
+            // sensor ("4" if present) so CamX bypasses multi-camera SAT fusion that caps at 30 fps.
+            val pinPhysicalId = if (settings.fps >= 60 && activeInfo.physicalIds.isNotEmpty()) {
+                when {
+                    activeInfo.physicalIds.contains("4") -> "4"
+                    else -> activeInfo.physicalIds.first()
+                }
+            } else null
+            if (ps != null) {
+                val previewOut = OutputConfiguration(ps)
+                if (pinPhysicalId != null) previewOut.setPhysicalCameraId(pinPhysicalId)
+                if (Build.VERSION.SDK_INT >= 33 &&
+                    useCases.contains(CameraCharacteristics.SCALER_AVAILABLE_STREAM_USE_CASES_PREVIEW.toLong())
+                ) {
+                    previewOut.streamUseCase = CameraCharacteristics.SCALER_AVAILABLE_STREAM_USE_CASES_PREVIEW.toLong()
+                }
+                outputs += previewOut
+            }
+            val streamOut = OutputConfiguration(streamSurface)
+            if (pinPhysicalId != null) streamOut.setPhysicalCameraId(pinPhysicalId)
+            if (Build.VERSION.SDK_INT >= 33 &&
+                useCases.contains(CameraCharacteristics.SCALER_AVAILABLE_STREAM_USE_CASES_VIDEO_RECORD.toLong())
+            ) {
+                streamOut.streamUseCase = CameraCharacteristics.SCALER_AVAILABLE_STREAM_USE_CASES_VIDEO_RECORD.toLong()
+            }
+            outputs += streamOut
+            val sessionType = if (useHighSpeed) {
+                SessionConfiguration.SESSION_HIGH_SPEED
+            } else {
+                SessionConfiguration.SESSION_REGULAR
+            }
             val cfg = SessionConfiguration(
-                SessionConfiguration.SESSION_REGULAR,
+                sessionType,
                 outputs,
                 executor,
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(s: CameraCaptureSession) {
                         session = s
-                        try {
-                            s.setRepeatingRequest(builder.build(), null, handler)
-                        } catch (_: Exception) {
+                        submitRepeating(builder, s)
+                    }
+
+                    override fun onConfigureFailed(s: CameraCaptureSession) {
+                        if (useHighSpeed) {
+                            isHighSpeedSession = false
+                            createRegularFallback(camera, ch, ps, streamSurface)
                         }
+                    }
+                },
+            )
+            camera.createCaptureSession(cfg)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun createRegularFallback(camera: CameraDevice, ch: CameraCharacteristics, ps: Surface?, streamSurface: Surface) {
+        try {
+            val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                if (ps != null) addTarget(ps)
+                addTarget(streamSurface)
+                chooseFpsRange(ch, settings.fps, settings.lockConstantFps)?.let {
+                    set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
+                }
+            }
+            previewBuilder = builder
+            applyParamsToBuilder(builder, ch)
+            val outs = buildList {
+                if (ps != null) add(OutputConfiguration(ps))
+                add(OutputConfiguration(streamSurface))
+            }
+            val cfg = SessionConfiguration(
+                SessionConfiguration.SESSION_REGULAR,
+                outs,
+                executor,
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(s: CameraCaptureSession) {
+                        session = s
+                        submitRepeating(builder, s)
                     }
 
                     override fun onConfigureFailed(s: CameraCaptureSession) {}
@@ -429,7 +693,65 @@ class CameraController(
         }
     }
 
-    private fun applyParamsToBuilder(b: CaptureRequest.Builder) {
+    private fun submitRepeating(builder: CaptureRequest.Builder, s: CameraCaptureSession) {
+        try {
+            if (isHighSpeedSession && s is CameraConstrainedHighSpeedCaptureSession) {
+                s.setRepeatingBurst(s.createHighSpeedRequestList(builder.build()), null, handler)
+            } else {
+                s.setRepeatingRequest(builder.build(), null, handler)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun applyParamsToBuilder(b: CaptureRequest.Builder, ch: CameraCharacteristics? = activeChars) {
+        b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+        b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+        b.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO)
+        b.set(CaptureRequest.CONTROL_AWB_MODE, settings.awbMode)
+
+        // Match Nothing stock camera: face-priority metering & simple face detection.
+        val scenes = ch?.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES) ?: intArrayOf()
+        if (scenes.contains(CaptureRequest.CONTROL_SCENE_MODE_FACE_PRIORITY)) {
+            b.set(CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_FACE_PRIORITY)
+        }
+        val faces = ch?.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES) ?: intArrayOf()
+        if (faces.contains(CaptureRequest.STATISTICS_FACE_DETECT_MODE_SIMPLE)) {
+            b.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, CaptureRequest.STATISTICS_FACE_DETECT_MODE_SIMPLE)
+        }
+
+        // Optical + Preview/Video stabilization (Nothing stock uses PREVIEW_STABILIZATION).
+        if (settings.stabilization) {
+            if (activeInfo.supportsPreviewStab && Build.VERSION.SDK_INT >= 33) {
+                b.set(
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION,
+                )
+            } else if (activeInfo.supportsVideoStab) {
+                b.set(
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON,
+                )
+            }
+            if (activeInfo.supportsOis) {
+                b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+            }
+        } else {
+            b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+            if (activeInfo.supportsOis) {
+                b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)
+            }
+        }
+
+        // Match Nothing stock camera: use FAST ISP modes so 4K/60fps never stalls on still-capture QnnDsp pipelines.
+        setIfSupported(b, ch?.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES), CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
+        setIfSupported(b, ch?.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES), CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+        setIfSupported(b, ch?.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES), CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_FAST)
+        setIfSupported(b, ch?.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES), CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_FAST)
+        setIfSupported(b, ch?.get(CameraCharacteristics.SHADING_AVAILABLE_MODES), CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_FAST)
+        setIfSupported(b, ch?.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES), CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_FAST)
+        b.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_FAST)
+
         if (activeInfo.hasFlash) {
             b.set(
                 CaptureRequest.FLASH_MODE,
@@ -454,28 +776,75 @@ class CameraController(
         }
     }
 
+    private fun setIfSupported(
+        b: CaptureRequest.Builder,
+        supported: IntArray?,
+        key: CaptureRequest.Key<Int>,
+        preferred: Int,
+    ) {
+        if (supported != null && supported.contains(preferred)) {
+            b.set(key, preferred)
+        }
+    }
+
     private fun applyControlParams() {
         val b = previewBuilder ?: return
         val s = session ?: return
         applyParamsToBuilder(b)
-        try {
-            s.setRepeatingRequest(b.build(), null, handler)
-        } catch (_: Exception) {
-        }
+        submitRepeating(b, s)
     }
 
     private fun closeInternal() {
         opened = false
+        isHighSpeedSession = false
+        encoderRunning.set(false)
         try { session?.close() } catch (_: Exception) {}
         session = null
         previewBuilder = null
-        try { cameraDevice?.close() } catch (_: Exception) {}
+        val dev = cameraDevice
         cameraDevice = null
+        if (dev != null) {
+            closeLock.lock()
+            try { closingDevice = true } finally { closeLock.unlock() }
+            try { dev.close() } catch (_: Exception) {
+                closeLock.lock()
+                try { closingDevice = false; closeCond.signalAll() } finally { closeLock.unlock() }
+            }
+            closeLock.lock()
+            try {
+                val deadline = System.nanoTime() + 600_000_000L
+                while (closingDevice) {
+                    val rem = deadline - System.nanoTime()
+                    if (rem <= 0L) break
+                    try { closeCond.awaitNanos(rem) } catch (_: InterruptedException) { break }
+                }
+                closingDevice = false
+            } finally {
+                closeLock.unlock()
+            }
+        }
+        try { mediaCodec?.stop() } catch (_: Exception) {}
+        try { mediaCodec?.release() } catch (_: Exception) {}
+        mediaCodec = null
+        try { encoderThread?.join(500) } catch (_: Exception) {}
+        encoderThread = null
+        try { codecInputSurface?.release() } catch (_: Exception) {}
+        codecInputSurface = null
         try { imageReader?.close() } catch (_: Exception) {}
         imageReader = null
         try { previewSurface?.release() } catch (_: Exception) {}
         previewSurface = null
         actualFps = 0
+    }
+
+    private fun tickFps() {
+        fpsCount++
+        val now = System.currentTimeMillis()
+        if (now - fpsWindowStartMs >= 1000L) {
+            actualFps = (fpsCount * 1000L / (now - fpsWindowStartMs).coerceAtLeast(1L)).toInt()
+            fpsCount = 0
+            fpsWindowStartMs = now
+        }
     }
 
     private fun processImage(img: Image) {
@@ -501,18 +870,11 @@ class CameraController(
         yuv.compressToJpeg(Rect(0, 0, w, h), settings.jpegQuality.coerceIn(40, 98), jpegOut)
         val raw = jpegOut.toByteArray()
 
-        fpsCount++
-        val now = System.currentTimeMillis()
-        if (now - fpsWindowStartMs >= 1000L) {
-            actualFps = (fpsCount * 1000L / (now - fpsWindowStartMs).coerceAtLeast(1L)).toInt()
-            fpsCount = 0
-            fpsWindowStartMs = now
-        }
-
-        onFrame(raw, raw.size, w, h, effectiveRotationDegrees(), effectiveMirror())
+        tickFps()
+        onFrame(raw, raw.size, w, h, effectiveRotationDegrees(), effectiveMirror(), false, true)
     }
 
-    private fun copyY(buf: java.nio.ByteBuffer, rowStride: Int, pixelStride: Int, w: Int, h: Int, dst: ByteArray) {
+    private fun copyY(buf: ByteBuffer, rowStride: Int, pixelStride: Int, w: Int, h: Int, dst: ByteArray) {
         buf.rewind()
         if (pixelStride == 1 && rowStride == w) {
             buf.get(dst, 0, w * h)
@@ -534,14 +896,13 @@ class CameraController(
     }
 
     private fun copyUVToNV21(
-        uBuf: java.nio.ByteBuffer, uRow: Int, uPix: Int,
-        vBuf: java.nio.ByteBuffer, vRow: Int, vPix: Int,
+        uBuf: ByteBuffer, uRow: Int, uPix: Int,
+        vBuf: ByteBuffer, vRow: Int, vPix: Int,
         cw: Int, ch: Int, dst: ByteArray, offset: Int,
     ) {
         uBuf.rewind()
         vBuf.rewind()
         var out = offset
-        // Fast path: standard semi-planar NV21 where V leads interleaved VU (vPix == 2, uPix == 2, vBuf overlaps uBuf - 1).
         for (row in 0 until ch) {
             val uBase = row * uRow
             val vBase = row * vRow
@@ -555,12 +916,32 @@ class CameraController(
     private fun chooseBestSize(choices: Array<Size>, targetW: Int, targetH: Int): Size {
         val exact = choices.firstOrNull { it.width == targetW && it.height == targetH }
         if (exact != null) return exact
-        return choices.minByOrNull { abs(it.width - targetW) + abs(it.height - targetH) } ?: Size(1280, 720)
+        return choices.minByOrNull { abs(it.width - targetW) + abs(it.height - targetH) } ?: Size(1920, 1080)
     }
 
-    private fun chooseFpsRange(ch: CameraCharacteristics, targetFps: Int): Range<Int>? {
+    private fun choosePreviewSize(choices: Array<Size>, target: Size): Size {
+        val targetRatio = target.width.toFloat() / target.height.toFloat()
+        val capped = choices.filter { it.width <= 1920 && it.height <= 1080 }
+        val pool = if (capped.isNotEmpty()) capped else choices.toList()
+        return pool.filter { abs(it.width.toFloat() / it.height.toFloat() - targetRatio) < 0.03f }
+            .maxByOrNull { it.width * it.height }
+            ?: pool.minByOrNull { abs(it.width - 1280) + abs(it.height - 720) }
+            ?: target
+    }
+
+    private fun chooseFpsRange(ch: CameraCharacteristics, targetFps: Int, lockConstant: Boolean): Range<Int>? {
         val ranges = ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: return null
-        return ranges.filter { it.upper >= targetFps }.minByOrNull { abs(it.upper - targetFps) + abs(it.lower - targetFps) }
-            ?: ranges.maxByOrNull { it.upper }
+        val matching = ranges.filter { it.upper >= targetFps }
+        if (matching.isEmpty() && targetFps >= 60) {
+            return if (lockConstant) Range(targetFps, targetFps) else Range(30, targetFps)
+        }
+        val pool = if (matching.isNotEmpty()) matching else ranges.toList()
+        return if (lockConstant) {
+            pool.minByOrNull { abs(it.upper - targetFps) + abs(it.lower - targetFps) }
+        } else {
+            // Prefer Nothing stock-like variable lower bound (e.g. [15, 30]) for cleaner low-light exposure.
+            pool.filter { it.upper == targetFps && it.lower < it.upper }.minByOrNull { it.lower }
+                ?: pool.minByOrNull { abs(it.upper - targetFps) }
+        }
     }
 }

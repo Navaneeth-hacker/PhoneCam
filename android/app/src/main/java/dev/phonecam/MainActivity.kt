@@ -11,6 +11,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.SurfaceTexture
 import android.graphics.drawable.GradientDrawable
+import android.hardware.camera2.CaptureRequest
 import android.hardware.display.DisplayManager
 import android.net.ConnectivityManager
 import android.net.LinkProperties
@@ -19,6 +20,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
+import android.util.Size
 import android.view.Display
 import android.view.GestureDetector
 import android.view.Gravity
@@ -41,6 +43,7 @@ import android.widget.SeekBar
 import android.widget.TextView
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import kotlin.math.abs
 
 class MainActivity : Activity() {
     private lateinit var settings: Settings
@@ -54,6 +57,7 @@ class MainActivity : Activity() {
     private lateinit var statusDot: View
     private lateinit var statusTitle: TextView
     private lateinit var statusAddr: TextView
+    private lateinit var lensBar: LinearLayout
     private lateinit var bottomBar: LinearLayout
     private lateinit var flipBtn: TextView
     private lateinit var torchBtn: TextView
@@ -65,6 +69,7 @@ class MainActivity : Activity() {
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private var dimmed = false
+    private var lastLensKey = ""
 
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(id: Int) {}
@@ -163,7 +168,10 @@ class MainActivity : Activity() {
             camera = CameraController(
                 ctx = this,
                 settings = settings,
-                onFrame = { jpeg, len, w, h, rot, mir -> server.pushFrame(jpeg, len, w, h, rot, mir) },
+                onFrame = { data, len, w, h, rot, mir, isH264, isKey ->
+                    server.pushFrame(data, len, w, h, rot, mir, isH264, isKey)
+                },
+                onCodecConfig = { spsPps -> server.onCodecConfig(spsPps) },
                 onStateChanged = { uiHandler.post { refreshUi() } },
             )
             syncDisplayRotation()
@@ -198,7 +206,7 @@ class MainActivity : Activity() {
             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                 override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
                     camera?.let {
-                        it.start()
+                        it.attachPreview(this@apply)
                         it.updatePreviewTransform(this@apply)
                     }
                 }
@@ -208,7 +216,7 @@ class MainActivity : Activity() {
                 }
 
                 override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                    camera?.stop()
+                    camera?.detachPreview()
                     return true
                 }
 
@@ -243,7 +251,7 @@ class MainActivity : Activity() {
             true
         }
 
-        // Top DroidCam-style status bar
+        // Top status bar
         val topWrap = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -266,13 +274,13 @@ class MainActivity : Activity() {
         val statusTextCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         statusTitle = TextView(this).apply {
             setTextColor(Color.WHITE)
-            textSize = 13f
+            textSize = 12.5f
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             text = "PhoneCam Ready"
         }
         statusAddr = TextView(this).apply {
             setTextColor(0xFF94A3B8.toInt())
-            textSize = 11.5f
+            textSize = 11f
             typeface = android.graphics.Typeface.MONOSPACE
             text = "Wi-Fi: --  ·  USB: :47470"
         }
@@ -296,7 +304,25 @@ class MainActivity : Activity() {
             }
         }
 
-        // Bottom DroidCam-style control dock
+        // Bottom column: Nothing-style lens zoom pills + control dock
+        val bottomCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+
+        lensBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = pillBg(0xB00F172A.toInt(), 20)
+            setPadding(dp(6), dp(4), dp(6), dp(4))
+        }
+        bottomCol.addView(
+            lensBar,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            },
+        )
+
         bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -310,7 +336,7 @@ class MainActivity : Activity() {
             val c = camera ?: return@dockBtn
             c.setTorch(!c.torchOn)
         }
-        resBtn = dockBtn("HD", "720p") { showVideoDialog() }
+        resBtn = dockBtn("4K", "1080p") { showVideoDialog() }
         evBtn = dockBtn("☀", "EV 0") { showExposureDialog() }
         orientBtn = dockBtn("↻", "Auto") { showOrientationDialog() }
         val cfgBtn = dockBtn("⚙", "Setup") { showSettingsDialog() }
@@ -318,8 +344,10 @@ class MainActivity : Activity() {
         for (b in listOf(flipBtn, torchBtn, resBtn, evBtn, orientBtn, cfgBtn)) {
             bottomBar.addView(b, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         }
+        bottomCol.addView(bottomBar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+
         root.addView(
-            bottomBar,
+            bottomCol,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM).apply {
                 setMargins(dp(12), dp(8), dp(12), dp(14))
             },
@@ -393,6 +421,39 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun refreshLensBar(cam: CameraController) {
+        val stops = buildList {
+            if (cam.activeInfo.minZoom <= 0.65f) add(0.6f)
+            add(1.0f)
+            if (cam.activeInfo.maxZoom >= 2.0f) add(2.0f)
+            if (cam.activeInfo.maxZoom >= 3.0f) add(3.0f)
+            if (cam.activeInfo.maxZoom >= 5.0f) add(5.0f)
+        }
+        val key = "${cam.activeInfo.id}:${stops.joinToString(",")}:${"%.1f".format(cam.zoomRatio)}"
+        if (key == lastLensKey) return
+        lastLensKey = key
+
+        val activeStop = stops.minByOrNull { abs(it - cam.zoomRatio) } ?: 1.0f
+        lensBar.removeAllViews()
+        for (z in stops) {
+            val selected = abs(z - activeStop) < 0.2f && abs(z - cam.zoomRatio) < 0.35f
+            val label = if (z < 1f) "${"%.1f".format(z)}x" else "${z.toInt()}x"
+            val tv = TextView(this).apply {
+                text = if (selected) "${"%.1f".format(cam.zoomRatio).removeSuffix(".0")}x" else label
+                textSize = 12f
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                setTextColor(if (selected) 0xFF0B1120.toInt() else Color.WHITE)
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(14).toFloat()
+                    setColor(if (selected) 0xFF34D399.toInt() else Color.TRANSPARENT)
+                }
+                setPadding(dp(11), dp(5), dp(11), dp(5))
+                setOnClickListener { cam.setZoom(z) }
+            }
+            lensBar.addView(tv)
+        }
+    }
+
     private fun refreshUi() {
         val cam = camera
         val nClients = server.clientCount
@@ -401,12 +462,15 @@ class MainActivity : Activity() {
         (statusDot.background as? GradientDrawable)?.setColor(dotColor)
 
         if (cam != null) {
-            val stateLabel = if (nClients > 0) "Streaming ($nClients)" else "Waiting for PC"
-            statusTitle.text = "$stateLabel · ${cam.activeInfo.label} · ${cam.activeSize.width}×${cam.activeSize.height} @ ${cam.actualFps}fps · ${"%.1f".format(cam.zoomRatio)}x"
+            refreshLensBar(cam)
+            val stateLabel = if (nClients > 0) "Streaming ($nClients)" else "Ready"
+            val stabTag = if (settings.stabilization && (cam.activeInfo.supportsPreviewStab || cam.activeInfo.supportsOis)) " · STAB" else ""
+            val codecTag = if (settings.codec == Settings.CODEC_H264) "H.264 ${settings.bitrateMbps}M" else "MJPEG ${settings.jpegQuality}%"
+            statusTitle.text = "$stateLabel · ${cam.activeInfo.label} · ${cam.activeSize.width}×${cam.activeSize.height} @ ${cam.actualFps}fps · $codecTag$stabTag"
             flipBtn.text = "⇄\n${if (cam.activeInfo.isFront) "Front" else "Back"}"
             torchBtn.text = if (cam.torchOn) "⚡\nOn" else "⚡\nOff"
             torchBtn.alpha = if (cam.activeInfo.hasFlash) 1f else 0.38f
-            resBtn.text = "HD\n${cam.activeSize.height}p"
+            resBtn.text = "${if (settings.codec == Settings.CODEC_H264) "H264" else "JPG"}\n${cam.activeSize.height}p"
             evBtn.text = "☀\nEV ${cam.evIndex}"
             orientBtn.text = when (settings.orientationMode) {
                 Settings.ORIENT_LANDSCAPE -> "↻\nLand"
@@ -433,21 +497,28 @@ class MainActivity : Activity() {
 
     private fun showVideoDialog() {
         val cam = camera ?: return
-        val presets = listOf(
-            Triple("640 × 480 (VGA)", 640, 480),
-            Triple("1280 × 720 (HD)", 1280, 720),
+        val avail = cam.activeInfo.resolutions
+        val candidates = listOf(
+            Triple("4096 × 3072 (Full Sensor 4:3)", 4096, 3072),
+            Triple("3840 × 2160 (4K UHD)", 3840, 2160),
+            Triple("3280 × 2464 (Full Front 4:3)", 3280, 2464),
+            Triple("2560 × 1920 (QHD 4:3)", 2560, 1920),
             Triple("1920 × 1080 (Full HD)", 1920, 1080),
-        )
-        val fpsOpts = listOf(24, 30, 60)
+            Triple("1280 × 720 (HD)", 1280, 720),
+            Triple("640 × 480 (VGA)", 640, 480),
+        ).filter { (_, w, h) -> avail.any { it.width == w && it.height == h } }
+            .ifEmpty { listOf(Triple("1920 × 1080", 1920, 1080), Triple("1280 × 720", 1280, 720)) }
+
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(12), dp(20), dp(8))
         }
-        box.addView(TextView(this).apply { text = "Resolution"; setTextColor(0xFF94A3B8.toInt()) })
+
+        box.addView(TextView(this).apply { text = "Resolution (Stock Sensor Modes)"; setTextColor(0xFF94A3B8.toInt()) })
         var selW = settings.width
         var selH = settings.height
         val resGroup = RadioGroup(this).apply {
-            presets.forEach { (label, w, h) ->
+            candidates.forEach { (label, w, h) ->
                 addView(RadioButton(this@MainActivity).apply {
                     text = label
                     isChecked = (w == selW && h == selH)
@@ -457,8 +528,42 @@ class MainActivity : Activity() {
         }
         box.addView(resGroup)
 
-        box.addView(TextView(this).apply { text = "Target FPS"; setTextColor(0xFF94A3B8.toInt()); setPadding(0, dp(12), 0, 0) })
+        box.addView(TextView(this).apply { text = "Codec"; setTextColor(0xFF94A3B8.toInt()); setPadding(0, dp(10), 0, 0) })
+        var selCodec = settings.codec
+        val codecGroup = RadioGroup(this).apply {
+            listOf(
+                Settings.CODEC_H264 to "H.264 Hardware (Max Quality / 4K / Low Bandwidth)",
+                Settings.CODEC_MJPEG to "MJPEG (Direct Browser Preview)",
+            ).forEach { (c, label) ->
+                addView(RadioButton(this@MainActivity).apply {
+                    text = label
+                    isChecked = (c == selCodec)
+                    setOnClickListener { selCodec = c }
+                })
+            }
+        }
+        box.addView(codecGroup)
+
+        var bitrate = settings.bitrateMbps
+        val brLabel = TextView(this).apply { text = "H.264 Bitrate: $bitrate Mbps"; setPadding(0, dp(10), 0, 0) }
+        val brSeek = SeekBar(this).apply {
+            max = 76 // 4..80 Mbps
+            progress = (bitrate - 4).coerceIn(0, 76)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                    bitrate = 4 + p
+                    brLabel.text = "H.264 Bitrate: $bitrate Mbps"
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+        }
+        box.addView(brLabel)
+        box.addView(brSeek)
+
+        box.addView(TextView(this).apply { text = "Target FPS"; setTextColor(0xFF94A3B8.toInt()); setPadding(0, dp(10), 0, 0) })
         var selFps = settings.fps
+        val fpsOpts = listOf(24, 30, 60)
         val fpsGroup = RadioGroup(this).apply {
             fpsOpts.forEach { f ->
                 addView(RadioButton(this@MainActivity).apply {
@@ -470,15 +575,29 @@ class MainActivity : Activity() {
         }
         box.addView(fpsGroup)
 
+        var stab = settings.stabilization
+        box.addView(CheckBox(this).apply {
+            text = "Stock Preview/Video Stabilization (OIS + EIS)"
+            isChecked = stab
+            setOnCheckedChangeListener { _, v -> stab = v }
+        })
+
+        var lockFps = settings.lockConstantFps
+        box.addView(CheckBox(this).apply {
+            text = "Lock constant FPS (uncheck for brighter low-light exposure)"
+            isChecked = lockFps
+            setOnCheckedChangeListener { _, v -> lockFps = v }
+        })
+
         var q = settings.jpegQuality
-        val qLabel = TextView(this).apply { text = "JPEG Quality: $q%"; setPadding(0, dp(12), 0, 0) }
+        val qLabel = TextView(this).apply { text = "MJPEG Quality: $q%"; setPadding(0, dp(10), 0, 0) }
         val qSeek = SeekBar(this).apply {
-            max = 58 // 40..98
+            max = 58
             progress = (q - 40).coerceIn(0, 58)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
                     q = 40 + p
-                    qLabel.text = "JPEG Quality: $q%"
+                    qLabel.text = "MJPEG Quality: $q%"
                 }
                 override fun onStartTrackingTouch(s: SeekBar?) {}
                 override fun onStopTrackingTouch(s: SeekBar?) {}
@@ -488,10 +607,14 @@ class MainActivity : Activity() {
         box.addView(qSeek)
 
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Video Format")
+            .setTitle("Video Format & Quality")
             .setView(ScrollView(this).apply { addView(box) })
             .setPositiveButton("Apply") { _, _ ->
+                settings.codec = selCodec
+                settings.bitrateMbps = bitrate
                 settings.jpegQuality = q
+                settings.stabilization = stab
+                settings.lockConstantFps = lockFps
                 settings.save()
                 cam.setResolution(selW, selH, selFps)
             }
@@ -531,13 +654,39 @@ class MainActivity : Activity() {
         box.addView(evSeek)
         box.addView(aeLock)
 
+        box.addView(TextView(this).apply { text = "White Balance"; setTextColor(0xFF94A3B8.toInt()); setPadding(0, dp(10), 0, 0) })
+        val wbOpts = listOf(
+            CaptureRequest.CONTROL_AWB_MODE_AUTO to "Auto (Stock)",
+            CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT to "Daylight",
+            CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT to "Cloudy",
+            CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT to "Tungsten / Warm Indoor",
+            CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT to "Fluorescent",
+        )
+        val wbGroup = RadioGroup(this).apply {
+            wbOpts.forEach { (mode, label) ->
+                addView(RadioButton(this@MainActivity).apply {
+                    text = label
+                    isChecked = (mode == settings.awbMode)
+                    setOnClickListener {
+                        settings.awbMode = mode
+                        settings.save()
+                        cam.applyLiveSettings()
+                    }
+                })
+            }
+        }
+        box.addView(wbGroup)
+
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Exposure & Brightness")
-            .setView(box)
+            .setTitle("Exposure & White Balance")
+            .setView(ScrollView(this).apply { addView(box) })
             .setPositiveButton("Done", null)
             .setNeutralButton("Reset") { _, _ ->
+                settings.awbMode = CaptureRequest.CONTROL_AWB_MODE_AUTO
+                settings.save()
                 cam.setAeLock(false)
                 cam.setExposure(0)
+                cam.applyLiveSettings()
             }
             .show()
     }

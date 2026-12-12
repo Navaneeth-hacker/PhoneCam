@@ -11,18 +11,22 @@ import java.net.Socket
 import java.net.URLDecoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.ArrayDeque
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
 class FramePacket(
-    val jpeg: ByteArray,
+    val data: ByteArray,
     val length: Int,
     val width: Int,
     val height: Int,
     val rotDeg: Int,
     val mirror: Boolean,
+    val isH264: Boolean,
+    val isKeyFrame: Boolean,
+    val isConfig: Boolean = false,
 )
 
 class StreamServer(
@@ -35,6 +39,8 @@ class StreamServer(
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
     private val clients = CopyOnWriteArrayList<ClientSession>()
+    @Volatile
+    private var cachedSpsPps: ByteArray? = null
 
     val clientCount: Int get() = clients.size
 
@@ -70,6 +76,7 @@ class StreamServer(
         serverSocket = null
         for (c in clients) c.close()
         clients.clear()
+        cachedSpsPps = null
         onClientCountChanged(0)
     }
 
@@ -78,10 +85,39 @@ class StreamServer(
         start(newPort)
     }
 
-    fun pushFrame(jpeg: ByteArray, length: Int, w: Int, h: Int, rotDeg: Int, mirror: Boolean) {
+    fun onCodecConfig(spsPps: ByteArray) {
+        val copy = spsPps.copyOf()
+        cachedSpsPps = copy
+        val cam = getCamera() ?: return
+        val pkt = FramePacket(
+            data = copy,
+            length = copy.size,
+            width = cam.activeSize.width,
+            height = cam.activeSize.height,
+            rotDeg = cam.effectiveRotationDegrees(),
+            mirror = cam.effectiveMirror(),
+            isH264 = true,
+            isKeyFrame = true,
+            isConfig = true,
+        )
+        for (c in clients) {
+            if (c.binary) c.offer(pkt)
+        }
+    }
+
+    fun pushFrame(
+        data: ByteArray,
+        length: Int,
+        w: Int,
+        h: Int,
+        rotDeg: Int,
+        mirror: Boolean,
+        isH264: Boolean,
+        isKeyFrame: Boolean,
+    ) {
         if (clients.isEmpty()) return
-        val copy = jpeg.copyOf(length)
-        val pkt = FramePacket(copy, length, w, h, rotDeg, mirror)
+        val copy = data.copyOf(length)
+        val pkt = FramePacket(copy, length, w, h, rotDeg, mirror, isH264, isKeyFrame)
         for (c in clients) c.offer(pkt)
     }
 
@@ -92,7 +128,6 @@ class StreamServer(
                 sock.close()
                 return
             }
-            // Drain HTTP headers
             while (true) {
                 val line = readLine(ins) ?: break
                 if (line.isEmpty()) break
@@ -132,7 +167,7 @@ class StreamServer(
 
     private fun streamClient(sock: Socket, binary: Boolean) {
         sock.soTimeout = 0
-        val out = BufferedOutputStream(sock.getOutputStream(), 64 * 1024)
+        val out = BufferedOutputStream(sock.getOutputStream(), 256 * 1024)
         if (binary) {
             out.write(
                 (
@@ -154,7 +189,28 @@ class StreamServer(
         }
         out.flush()
 
-        val session = ClientSession(sock, out, binary)
+        val cam = getCamera()
+        val isH264 = settings.codec == Settings.CODEC_H264
+        val session = ClientSession(sock, out, binary, expectH264Start = (binary && isH264))
+        if (binary && isH264 && cam != null) {
+            cachedSpsPps?.let { cfg ->
+                session.offer(
+                    FramePacket(
+                        data = cfg,
+                        length = cfg.size,
+                        width = cam.activeSize.width,
+                        height = cam.activeSize.height,
+                        rotDeg = cam.effectiveRotationDegrees(),
+                        mirror = cam.effectiveMirror(),
+                        isH264 = true,
+                        isKeyFrame = true,
+                        isConfig = true,
+                    )
+                )
+            }
+            cam.requestSyncFrame()
+        }
+
         clients += session
         onClientCountChanged(clients.size)
         try {
@@ -176,6 +232,7 @@ class StreamServer(
                 .put("hasFlash", cam.activeInfo.hasFlash)
                 .put("torch", cam.torchOn)
                 .put("zoom", cam.zoomRatio.toDouble())
+                .put("minZoom", cam.activeInfo.minZoom.toDouble())
                 .put("maxZoom", cam.activeInfo.maxZoom.toDouble())
                 .put("ev", cam.evIndex)
                 .put("evMin", cam.activeInfo.evMin)
@@ -185,6 +242,10 @@ class StreamServer(
                 .put("height", cam.activeSize.height)
                 .put("fps", settings.fps)
                 .put("actualFps", cam.actualFps)
+                .put("codec", settings.codec)
+                .put("bitrateMbps", settings.bitrateMbps)
+                .put("stabilization", settings.stabilization)
+                .put("awbMode", settings.awbMode)
                 .put("rotDeg", cam.effectiveRotationDegrees())
                 .put("mirror", cam.effectiveMirror())
                 .put("quality", settings.jpegQuality)
@@ -203,6 +264,7 @@ class StreamServer(
 
     private fun applyCommand(params: Map<String, String>) {
         val cam = getCamera() ?: return
+        var needReconfig = false
         params["camera"]?.let { v ->
             if (v == "next") cam.switchCamera(null) else cam.switchCamera(v)
         }
@@ -222,6 +284,16 @@ class StreamServer(
                 "0", "false" -> cam.setAeLock(false)
             }
         }
+        params["stabilization"]?.let { v ->
+            settings.stabilization = (v == "1" || v == "true" || (v == "toggle" && !settings.stabilization))
+            settings.save()
+            cam.applyLiveSettings()
+        }
+        params["awb"]?.toIntOrNull()?.let { m ->
+            settings.awbMode = m
+            settings.save()
+            cam.applyLiveSettings()
+        }
         params["mirror"]?.let { v ->
             settings.mirror = when (v) {
                 "toggle" -> !settings.mirror
@@ -234,6 +306,21 @@ class StreamServer(
             settings.jpegQuality = q.coerceIn(40, 98)
             settings.save()
         }
+        params["bitrate"]?.toIntOrNull()?.let { mb ->
+            settings.bitrateMbps = mb.coerceIn(4, 80)
+            settings.save()
+            needReconfig = true
+        }
+        params["codec"]?.let { c ->
+            if (c == Settings.CODEC_H264 || c == Settings.CODEC_MJPEG) {
+                if (settings.codec != c) {
+                    settings.codec = c
+                    settings.save()
+                    cachedSpsPps = null
+                    needReconfig = true
+                }
+            }
+        }
         params["orientation"]?.toIntOrNull()?.let { m ->
             settings.orientationMode = m.coerceIn(0, 2)
             settings.save()
@@ -244,11 +331,16 @@ class StreamServer(
                 val w = sp[0].toIntOrNull()
                 val h = sp[1].toIntOrNull()
                 val fps = params["fps"]?.toIntOrNull() ?: settings.fps
-                if (w != null && h != null) cam.setResolution(w, h, fps)
+                if (w != null && h != null) {
+                    cam.setResolution(w, h, fps)
+                    needReconfig = false
+                }
             }
         } ?: params["fps"]?.toIntOrNull()?.let { fps ->
             cam.setResolution(settings.width, settings.height, fps)
+            needReconfig = false
         }
+        if (needReconfig) cam.reconfigure()
         params["focus"]?.let { f ->
             val sp = f.split(',')
             if (sp.size == 2) {
@@ -327,19 +419,43 @@ class StreamServer(
     private class ClientSession(
         private val sock: Socket,
         private val out: BufferedOutputStream,
-        private val binary: Boolean,
+        val binary: Boolean,
+        expectH264Start: Boolean,
     ) {
         private val lock = ReentrantLock()
         private val cond = lock.newCondition()
-        private var pending: FramePacket? = null
+        private val queue = ArrayDeque<FramePacket>(64)
+        private var waitingForKeyframe = expectH264Start
         @Volatile
         private var closed = false
         private val headerBuf = ByteBuffer.allocate(16).order(ByteOrder.BIG_ENDIAN)
 
         fun offer(pkt: FramePacket) {
+            if (pkt.isH264 && !binary) return
             lock.withLock {
                 if (closed) return
-                pending = pkt
+                if (!pkt.isH264) {
+                    // MJPEG: keep only the latest frame for minimal latency.
+                    queue.clear()
+                    queue.addLast(pkt)
+                    cond.signal()
+                    return
+                }
+                if (waitingForKeyframe && !pkt.isConfig && !pkt.isKeyFrame) {
+                    return
+                }
+                if (pkt.isKeyFrame && !pkt.isConfig) {
+                    waitingForKeyframe = false
+                }
+                if (queue.size >= 60) {
+                    // Slow client fallback: drop queued frames until next keyframe.
+                    queue.clear()
+                    if (!pkt.isConfig && !pkt.isKeyFrame) {
+                        waitingForKeyframe = true
+                        return
+                    }
+                }
+                queue.addLast(pkt)
                 cond.signal()
             }
         }
@@ -347,16 +463,16 @@ class StreamServer(
         fun loop() {
             while (!closed) {
                 val pkt: FramePacket = lock.withLock {
-                    while (!closed && pending == null) {
+                    while (!closed && queue.isEmpty()) {
                         cond.await()
                     }
-                    val p = pending
-                    pending = null
-                    p
+                    if (closed) null else queue.pollFirst()
                 } ?: continue
 
                 try {
                     if (binary) {
+                        var flags = if (pkt.mirror) 1 else 0
+                        if (pkt.isH264) flags = flags or 2
                         headerBuf.clear()
                         headerBuf.put('P'.code.toByte())
                         headerBuf.put('C'.code.toByte())
@@ -366,10 +482,10 @@ class StreamServer(
                         headerBuf.putShort(pkt.width.toShort())
                         headerBuf.putShort(pkt.height.toShort())
                         headerBuf.putShort(pkt.rotDeg.toShort())
-                        headerBuf.put(if (pkt.mirror) 1.toByte() else 0.toByte())
+                        headerBuf.put(flags.toByte())
                         headerBuf.put(0.toByte())
                         out.write(headerBuf.array())
-                        out.write(pkt.jpeg, 0, pkt.length)
+                        out.write(pkt.data, 0, pkt.length)
                         out.flush()
                     } else {
                         val partHdr = (
@@ -378,7 +494,7 @@ class StreamServer(
                                 "Content-Length: ${pkt.length}\r\n\r\n"
                             ).toByteArray(Charsets.US_ASCII)
                         out.write(partHdr)
-                        out.write(pkt.jpeg, 0, pkt.length)
+                        out.write(pkt.data, 0, pkt.length)
                         out.write("\r\n".toByteArray(Charsets.US_ASCII))
                         out.flush()
                     }
@@ -391,6 +507,7 @@ class StreamServer(
         fun close() {
             lock.withLock {
                 closed = true
+                queue.clear()
                 cond.signalAll()
             }
             try { sock.close() } catch (_: Exception) {}
@@ -418,17 +535,21 @@ class StreamServer(
 <body>
   <h1>PhoneCam Live Feed</h1>
   <div id="meta">Connecting...</div>
-  <img id="feed" src="/video" alt="Camera stream" />
+  <img id="feed" src="/video" alt="Switch to MJPEG for browser live preview (H.264 streams directly to phonecam receiver)" />
   <div class="bar">
     <button onclick="cmd('camera=next')">Flip Camera</button>
     <button onclick="cmd('torch=toggle')">Torch</button>
+    <button onclick="cmd('stabilization=toggle')">OIS/EIS</button>
     <button onclick="cmd('mirror=toggle')">Mirror</button>
+    <button onclick="cmd('codec=mjpeg');location.reload()">MJPEG Preview</button>
+    <button onclick="cmd('codec=h264')">H.264 Max Quality</button>
     <select id="res" onchange="cmd('res='+this.value)">
-      <option value="640x480">640x480</option>
-      <option value="1280x720" selected>1280x720</option>
-      <option value="1920x1080">1920x1080</option>
+      <option value="1280x720">1280x720 (HD)</option>
+      <option value="1920x1080" selected>1920x1080 (FHD)</option>
+      <option value="3840x2160">3840x2160 (4K UHD)</option>
+      <option value="4096x3072">4096x3072 (Full 4:3)</option>
     </select>
-    <label>Zoom <input id="zoom" type="range" min="1" max="4" step="0.1" value="1" oninput="cmd('zoom='+this.value)" /></label>
+    <label>Zoom <input id="zoom" type="range" min="0.6" max="10" step="0.1" value="1" oninput="cmd('zoom='+this.value)" /></label>
   </div>
 <script>
 async function cmd(q) {
@@ -444,9 +565,10 @@ async function poll() {
 function update(s) {
   if (!s || s.error) return;
   document.getElementById('meta').textContent =
-    s.cameraLabel + ' · ' + s.width + 'x' + s.height + ' @ ' + s.actualFps + ' fps · rot ' + s.rotDeg + '° · clients ' + s.clients;
+    s.cameraLabel + ' · ' + s.width + 'x' + s.height + ' @ ' + s.actualFps + 'fps (' + s.codec.toUpperCase() + ') · zoom ' + Number(s.zoom).toFixed(1) + 'x · clients ' + s.clients;
   const z = document.getElementById('zoom');
-  z.max = s.maxZoom || 4;
+  z.min = s.minZoom || 0.6;
+  z.max = s.maxZoom || 10;
   z.value = s.zoom || 1;
 }
 setInterval(poll, 1500);
