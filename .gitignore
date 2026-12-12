@@ -1,0 +1,10 @@
+android/.gradle/
+android/app/build/
+android/build/
+android/.kotlin/
+android/local.properties
+*.iml
+.idea/
+receiver/phonecam-receiver
+*.o
+*.apk
